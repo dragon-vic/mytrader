@@ -72,6 +72,8 @@ LiveClock在线程池触发，回调先回到NT事件循环。事件入口检查
 
 用 `python run.py start etf_arb --background` 启动，`python run.py status` 查看会话，`python run.py stop etf_arb` 请求受管理的退出。监控使用 `python strategies/etf_arb/monitor.py`，按 `MONITORING.md` 先刷新再汇报。
 
+SSH 登录实盘服务器后，使用 `python -m strategies.etf_arb.pair_control status|pause|resume [组合]` 查询或调整单组合。后台读取本机请求，过期和上次运行的请求失效。暂停和恢复在策略事件循环中生效并刷盘，风险退出继续按现有规则执行。命令及返回值见 `MONITORING.md`。
+
 人工复核状态会在停机期间保持连接、保存检查点并输出STOP_WAITING，处理对应订单/单位/仓位后继续退出。紧急结束进程前保留报告和检查点，下一次启动按原订单及真实仓位恢复流程核对。系统ShutdownSystem、Ctrl+C和NodeStopController汇入同一受管理停止任务。
 
 事故机制与防再发要求记录在`docs/production_incidents.md`。历史操作和验证记录在`legacy/docs/etf_operations_before_runtime_refactor_20261117.md`，本轮验证与Claude审查证据位于`research/runtime_refactor_20261117/`。环境、配置和性能数字按对应证据解释。

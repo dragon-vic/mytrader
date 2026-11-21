@@ -15,6 +15,24 @@ AWS项目：`/home/ubuntu/pycharm_nt`。此说明供用户和已经具备服务�
 
 每次汇报先执行命令刷新，固定文件是上次查询快照。只读取文件时，先检查`generated_at`和`data_asof`。
 
+## 组合控制
+
+SSH 登录 AWS 后，在项目根目录使用策略运行账号执行。命令通过本机运行目录提交请求，策略在事件循环应用并返回 JSON。
+
+```bash
+cd /home/ubuntu/pycharm_nt
+/home/ubuntu/miniconda/envs/nt/bin/python -m strategies.etf_arb.pair_control status
+/home/ubuntu/miniconda/envs/nt/bin/python -m strategies.etf_arb.pair_control status MSTR
+/home/ubuntu/miniconda/envs/nt/bin/python -m strategies.etf_arb.pair_control pause MSTU
+/home/ubuntu/miniconda/envs/nt/bin/python -m strategies.etf_arb.pair_control resume MSTU
+```
+
+支持组合名和能唯一确定组合的合约简称，例如 `MSTR` 对应 `MSTU`。同一个简称匹配多个组合时，改用组合名，例如 `SKUU` 或 `SKDD`。
+
+暂停只禁止该组合开仓和加仓。已提交订单继续核对，风险修复和正常退出继续执行。恢复前核对两腿在途订单、NT 仓位、已有对冲和交易所合约状态。恢复成功清零该组合开仓失败计数，下一次开仓或加仓重新走盘口确认。
+
+`applied` 表示已写入检查点，`unchanged` 表示已是目标状态。`rejected` 带拒绝原因。`unavailable` 表示命令未获持久化确认。收到超时回执时执行 `status <组合>` 核对是否生效。若 `reason` 为 `checkpoint_failed`，组合在内存中保持暂停，并进入策略原有检查点故障处理。一次执行一条命令，请求有效期五秒，升级由受管理的重启生效。仅在用户要求操作时执行 `pause` 或 `resume`。
+
 ## 汇报顺序
 
 1. 数据时间、运行状态、是否有异常或心跳过期。

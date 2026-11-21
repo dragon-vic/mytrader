@@ -28,6 +28,7 @@ from utils.execution import OrderCheck, OrderResolution, margin_with_fees, retry
 from .baseline import Baseline, DAY, FairValue, HOUR, MINUTE, MarketCalendar
 from .config import EtfArbConfig, PairConfig
 from .market import Market, entry_gap, exit_gap, sweep
+from .pair_control import ACTIONS, serve as serve_pair_control
 from utils.runtime_lock import RuntimeLock
 from .recorder import EventRecorder
 from .close_reference import read_cache, refresh as refresh_references
@@ -161,6 +162,7 @@ class EtfArbStrategy(LiveStrategy):
         self.notifier = None
         self.notification_error = None
         self.runtime_lock = None
+        self.pair_control = None
         self.state_failed = False
         self.startup_failed = False
         self.startup_complete = False
@@ -221,6 +223,9 @@ class EtfArbStrategy(LiveStrategy):
             self._start_strategy()
             self.startup_complete = True
             self._save()
+            if self.event_loop is not None:
+                self.pair_control = self.event_loop.create_task(
+                    serve_pair_control(self.state_path, self.started_ns, self._apply_pair_control, self.log))
         except Exception as exc:
             self.startup_failed = True
             self.fault_reason = f'startup_failed:{type(exc).__name__}:{exc}'
@@ -1242,6 +1247,90 @@ class EtfArbStrategy(LiveStrategy):
                 self.notification_error = f'pause:{type(exc).__name__}'
                 self.log.error(f'WeCom pause notification failed error={type(exc).__name__}')
 
+    def _apply_pair_control(self, action, target):
+        self._assert_thread()
+        if action not in ACTIONS:
+            return {'result': 'rejected', 'reason': 'unknown_action'}
+
+        def pair_status(name):
+            stage = self.stages.get(name)
+            return {'paused': name in self.paused, 'phase': stage.phase if stage else None,
+                    'pending_orders': sum(order.pair == name and not order.terminal for order in self.orders.values())}
+
+        if action == 'status' and target is None:
+            return {'result': 'ok', 'ready': self.ready, 'stopping': self.stopping or self.exiting,
+                    'fault': self.fault_reason or None, 'pairs': {name: pair_status(name) for name in self.pairs}}
+        target = (target or '').strip().upper()
+        name = target
+        if name not in self.pairs:
+            matches = [pair for pair in self.pairs if target and any(
+                target.removesuffix('USDT') == self._symbol(iid).removesuffix('USDT') for iid in self._ids(pair))]
+            if len(matches) != 1:
+                return {'result': 'rejected', 'reason': 'ambiguous_pair' if matches else 'unknown_pair', 'matches': matches}
+            name = matches[0]
+        if action == 'status':
+            return {'result': 'ok', 'pair': name, **pair_status(name)}
+
+        pause = action == 'pause'
+        if not self.startup_complete or self.stopping or self.exiting or self.state_failed:
+            reason = 'strategy_unavailable'
+        elif pause == (name in self.paused):
+            return {'result': 'unchanged', 'pair': name, **pair_status(name)}
+        else:
+            reason = None if pause else self._pair_resume_block(name)
+        if reason:
+            self._record('pair_control_rejected', pair=name, action=action, reason=reason)
+            return {'result': 'rejected', 'pair': name, 'reason': reason, **pair_status(name)}
+
+        previous_retry = self.execution_retries.get(name)
+        saved = False
+        try:
+            if pause:
+                self._pause_pair(name, 'operator_request')
+            else:
+                self.paused.remove(name)
+                self.execution_retries.pop(name, None)
+                self._drop_entry_confirmation(name)
+            stage = self.stages.get(name)
+            if stage:
+                stage.entry_confirmed = False
+            saved = self._save()
+        finally:
+            if not saved:
+                self.paused.add(name)
+                if previous_retry is not None:
+                    self.execution_retries[name] = previous_retry
+        if not saved:
+            return {'result': 'unavailable', 'pair': name, 'reason': 'checkpoint_failed', **pair_status(name)}
+        self._record('pair_control_applied', pair=name, action=action, paused=pause)
+        return {'result': 'applied', 'pair': name, **pair_status(name)}
+
+    def _pair_resume_block(self, name):
+        if not self.ready or self.fault_reason or self.audit_failed:
+            return 'strategy_unavailable'
+        ids = self._ids(name)
+        instruments = {str(iid) for iid in ids}
+        retry = self.execution_retries.get(name)
+        if retry and retry.recovering:
+            return 'execution_recovery_in_progress'
+        if (any(not order.terminal and order.instrument in instruments for order in self.orders.values()) or
+                any(self.cache.orders_open(instrument_id=iid) or self.cache.orders_inflight(instrument_id=iid) for iid in ids)):
+            return 'orders_pending'
+        stage = self.stages.get(name)
+        if stage and (stage.phase != 'holding' or stage.exit_reason or stage.adding_error or stage.pause_after_exit or
+                      stage.reconciled_epoch_ns != self.pair_epochs[name]):
+            return 'stage_requires_recovery'
+        if stage:
+            underlying = ids[1]
+            target = self._quantity(underlying, -stage.quantities[0] * stage.hedge_slope)
+            if abs(stage.quantities[1] - target) >= float(self.instruments[underlying].size_increment) / 2:
+                return 'hedge_reconciliation_required'
+        for iid in ids:
+            position = sum((p.signed_decimal_qty() for p in self.cache.positions_open(instrument_id=iid)), Decimal(0))
+            if abs(float(position) - self._instrument_quantity(iid)) >= float(self.instruments[iid].size_increment) / 2:
+                return 'position_reconciliation_required'
+        return self._venue_reason(name, self.clock.timestamp_ns())
+
     # 同一双腿批次只计一次失败，恢复中的失败单独限次。
     def _execution_failed(self, stage, pending, reason, *, order_id=None, exchange_reason=None):
         now = self.clock.timestamp_ns()
@@ -2163,6 +2252,7 @@ class EtfArbStrategy(LiveStrategy):
                    'paused': sorted(self.paused), 'seen_fills': list(self.seen_fills),
                    'execution_retries': {name: asdict(retry) for name, retry in self.execution_retries.items()},
                    'fault': self.fault_reason, 'stopped': self.stopping,
+                   'control_generation': self.started_ns if self.event_loop is not None else None,
                    'event_epochs': self.pair_epochs, 'special_events': [asdict(e) for e in self.events]}
         try:
             write_state(self.state_path, payload)
@@ -2287,6 +2377,9 @@ class EtfArbStrategy(LiveStrategy):
         self._close_resources()
 
     def _close_resources(self):
+        if self.pair_control:
+            self.pair_control.cancel()
+            self.pair_control = None
         notifier, self.notifier = self.notifier, None
         if notifier:
             try:
