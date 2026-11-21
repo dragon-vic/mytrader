@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from decimal import Decimal
+from math import isfinite
 from typing import Any
 
 from dotenv import load_dotenv
@@ -39,6 +40,16 @@ def market_order_limits(instrument) -> tuple[float, float]:
     if not 0 < minimum <= maximum:
         raise ValueError(f'{instrument.id}: invalid market quantity bounds')
     return minimum, maximum
+
+
+def market_order_price_band(info) -> tuple[float, float]:
+    percent = next((item for item in info['filters'] if item['filterType'] == 'PERCENT_PRICE'), {})
+    lower = float(percent['multiplierDown'])
+    upper = float(percent['multiplierUp'])
+    take = float(info['marketTakeBound'])
+    if not (isfinite(upper) and 0 < lower <= 1 <= upper and 0 < take < 1):
+        raise ValueError('invalid Binance market order price band')
+    return max(lower, 1 - take), min(upper, 1 + take)
 
 
 def credentials() -> tuple[str, str]:

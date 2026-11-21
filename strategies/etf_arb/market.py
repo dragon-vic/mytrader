@@ -26,6 +26,10 @@ class Market:
     funding_history_ready: bool = False
     funding_rate: float = 0.
     mark: float = 0.
+    bid_changed_ns: int = 0
+    ask_changed_ns: int = 0
+    mark_changed_ns: int = 0
+    mark_event_ns: int = 0
     book: OrderBook = field(init=False)
 
     def __post_init__(self):

@@ -1,5 +1,6 @@
 """保留未知订单，查询真实成交后再经NT报告链路更新订单和持仓。"""
 from decimal import Decimal
+import re
 
 from nautilus_trader.adapters.binance.common.enums import BinanceKeyType
 from nautilus_trader.adapters.binance.factories import (
@@ -14,6 +15,13 @@ from nautilus_trader.model.enums import OrderStatus
 from nautilus_trader.model.objects import Quantity
 
 from utils.execution import OrderResolution, uncertain_order_error
+
+MARKET_PRICE_REJECT = -4131
+_MARKET_PRICE_REASON = re.compile(r'(?<!\d)-4131(?!\d)|\bMARKET_ORDER_REJECT\b')
+
+
+def is_market_price_rejection(reason):
+    return bool(_MARKET_PRICE_REASON.search(str(reason)))
 
 
 class ConfirmedBinanceFuturesClient(BinanceFuturesExecutionClient):
@@ -43,6 +51,8 @@ class ConfirmedBinanceFuturesClient(BinanceFuturesExecutionClient):
                 self._log.warning(f'ORDER_UNRESOLVED client_order_id={client_order_id}')
                 self.uncertain_orders.add(client_order_id)
             return
+        if isinstance(detail, dict) and str(detail.get('code')) == str(MARKET_PRICE_REJECT):
+            reason = f'BINANCE_ERROR_CODE={MARKET_PRICE_REJECT} {reason}'
         super().generate_order_rejected(strategy_id, instrument_id, client_order_id, reason,
                                         ts_event, due_post_only)
 
