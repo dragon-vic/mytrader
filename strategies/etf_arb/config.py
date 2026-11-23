@@ -70,6 +70,10 @@ class EtfArbConfig(StrategyConfig, frozen=True):
     capture_max_disk_mb: int
     capture_min_free_mb: int
     entry_gap_cap: float = 0.25
+    exit_confirmation_ms: int = 100
+    entry_price_band_buffer: float = 0.002
+    account_leverage: int = 10
+    account_leverage_overrides: dict[str, int] = {}
 
     def __post_init__(self):
         if not self.pairs or len({p.name for p in self.pairs}) != len(self.pairs):
@@ -89,6 +93,12 @@ class EtfArbConfig(StrategyConfig, frozen=True):
             raise ValueError('exit thresholds must be below entry_gap')
         if not isfinite(self.entry_gap_cap) or self.entry_gap_cap < self.entry_gap:
             raise ValueError('entry_gap_cap must be finite and at least entry_gap')
+        if not 0 <= self.entry_price_band_buffer < .03:
+            raise ValueError('invalid entry price band buffer')
+        symbols = {iid.symbol.value.removesuffix('-PERP') for p in self.pairs for iid in (p.etf, p.underlying)}
+        if (self.account_leverage <= 0 or self.account_leverage_overrides.keys() - symbols
+                or any(value <= 0 for value in self.account_leverage_overrides.values())):
+            raise ValueError('invalid contract leverage configuration')
         if not self.exit_gap_cap < self.confirmation_reset_gap < self.entry_gap:
             raise ValueError('confirmation reset must be between exit cap and entry threshold')
         if not 0 < self.close_flatten_minutes < self.close_block_minutes:
@@ -101,7 +111,7 @@ class EtfArbConfig(StrategyConfig, frozen=True):
             raise ValueError('invalid reference anchor controls')
         if not 0 < self.calibration_cap < self.anchor_reference_cap < self.entry_gap:
             raise ValueError('reference adjustment cap must be between calibration_cap and entry_gap')
-        if min(self.confirmation_ms, self.max_depth_age_ms,
+        if min(self.confirmation_ms, self.exit_confirmation_ms, self.max_depth_age_ms,
                self.max_funding_age_ms, self.order_timeout_ms, self.hedge_timeout_ms,
                self.retry_interval_ms, self.watchdog_ms) <= 0:
             raise ValueError('execution time limits must be positive')

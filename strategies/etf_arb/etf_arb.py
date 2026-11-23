@@ -74,6 +74,7 @@ class Stage:
     exit_failures: int = 0
     last_failed_exit_batch: str = ''
     entry_batch_origin: list[float] | None = None
+    exit_candidate_ns: int = 0
 
     def __post_init__(self):
         if not self.hedge_slope:
@@ -92,9 +93,13 @@ class Pending(OrderCheck):
     terminal: bool = False
     expected_price: float | None = None
     reserved_margin: float = 0.
+    reserved_notional: float = 0.
     batch_id: str = ''
     unresolved: bool = False
     alerted: bool = False
+    band_touch_ns: int = 0
+    ws_terminal_conflict: bool = False
+    venue_terminal_seen: bool = False
 
 
 @dataclass
@@ -108,6 +113,9 @@ class ExecutionRetry:
     halted: bool = False
     band_rejected_at: dict[str, int] = field(default_factory=dict)
     rollback_entry: bool = False
+    price_band_only: bool = False
+    price_band_hits: dict[str, int] = field(default_factory=dict)
+    price_band_side: int = 0
 
 
 @dataclass
@@ -143,6 +151,8 @@ class EtfArbStrategy(LiveStrategy):
         self.stages: dict[str, Stage] = {}
         self.executing_pair: str | None = None
         self.orders: dict[str, Pending] = {}
+        self.ws_order_terminals: dict[str, OrderResolution] = {}
+        self.entry_band_orders = {}
         self.confirmations: dict[str, tuple[int, FairValue, int]] = {}
         self.confirmed: set[str] = set()
         self.capital_state: CapitalState | None = None
@@ -277,6 +287,7 @@ class EtfArbStrategy(LiveStrategy):
                                        'price_encoding': 'float64; instrument precision in exchange specification'})
         self._recover()
         self.msgbus.subscribe(f'events.order_resolution.{self.id}', self._receive_order_resolution)
+        self.msgbus.subscribe(f'events.order_ws_terminal.{self.id}', self._receive_ws_terminal)
         symbols = [self._symbol(iid) for iid in self.markets]
         events = load_events(self.config.special_events_path, symbols)
         self._validate_events(events, now)
@@ -323,6 +334,11 @@ class EtfArbStrategy(LiveStrategy):
         try:
             if event.name == 'etf.watchdog':
                 self._watchdog(event)
+            elif event.name.startswith('etf.exit_confirm.'):
+                name, _, token = event.name.removeprefix('etf.exit_confirm.').rpartition('.')
+                stage = self.stages.get(name)
+                if stage and token == str(stage.exit_candidate_ns):
+                    self._drive()
             else:
                 name, _, token = event.name.removeprefix('etf.confirm.').rpartition('.')
                 candidate = self.confirmations.get(name)
@@ -435,7 +451,7 @@ class EtfArbStrategy(LiveStrategy):
                         self.capital_retry_ns = self.clock.timestamp_ns() + 5_000_000_000
                     self._record('capital_snapshot_discarded', reason='orders_or_positions_changed_during_read')
                     continue
-                pnl, margin = portfolio_risk(self.stages, self.markets, self.pairs)
+                pnl, margin, _ = portfolio_risk(self.stages, self.markets, self.pairs)
                 if not math.isfinite(pnl + margin):
                     snapshot, error = None, 'capital_market_price_unavailable'
                 else:
@@ -488,8 +504,12 @@ class EtfArbStrategy(LiveStrategy):
         self._drive()
 
     def _available_capital(self):
+        return self._capital_headroom()[0]
+
+    def _capital_headroom(self):
         return capital_headroom(self.capital_state, self.stages, self.orders, self.markets, self.pairs,
-                                self.realized_pnl, self.fees, float(self.config.capital_fraction))
+                                self.realized_pnl, self.fees, float(self.config.capital_fraction),
+                                float(self.config.gross_leverage))
 
     def _capital_status(self, now):
         latest = self.last_capital_snapshot
@@ -843,15 +863,30 @@ class EtfArbStrategy(LiveStrategy):
     def _entry_gap_allowed(self, gap):
         return self.config.entry_gap <= gap <= self.config.entry_gap_cap
 
-    def _entry_band_boundary(self, iid, buy, now):
+    def _entry_band_boundary(self, iid, buy, now, buffered=True):
         band = self.market_price_bands.get(iid)
         market = self.markets[iid]
         mark = market.mark
         if (band is None or not math.isfinite(mark) or mark <= 0
                 or not 0 <= now - market.mark_event_ns <= ENTRY_MARK_MAX_AGE_NS):
             return None
-        tick = float(self.instruments[iid].price_increment)
-        return mark * band[1] - tick if buy else mark * band[0] + tick
+        boundary = mark * (band[1] if buy else band[0])
+        if not buffered:
+            return boundary
+        instrument = self.instruments[iid]
+        tick = float(instrument.price_increment)
+        hits = 1
+        if self.execution_retries:
+            key = self._entry_band_side(iid, buy)
+            for name in self.by_instrument[iid]:
+                retry = self.execution_retries.get(name)
+                if retry:
+                    hits = max(hits, retry.price_band_hits.get(key, 0))
+        buffer = max(tick, mark * self.config.entry_price_band_buffer) * hits
+        steps = (boundary - buffer if buy else boundary + buffer) / tick
+        ticks = math.floor(steps + 1e-10) if buy else math.ceil(steps - 1e-10)
+        rounded = round(ticks * tick, instrument.price_precision)
+        return rounded if (rounded > mark if buy else rounded < mark) else None
 
     def _entry_band_ready(self, name, side, multiple, now):
         for iid, buy in zip(self._ids(name), (side < 0, side * multiple > 0)):
@@ -933,9 +968,38 @@ class EtfArbStrategy(LiveStrategy):
                        reentry=name in self.stages)
         self.clock.set_time_alert_ns(f'etf.confirm.{name}.{now}', deadline, callback=self._timer_event)
 
+    def _drop_exit_confirmation(self, stage):
+        started = stage.exit_candidate_ns
+        if started:
+            stage.exit_candidate_ns = 0
+            self.cancel_timer_if_active(f'etf.exit_confirm.{stage.pair}.{started}')
+
+    def _reversion_ready(self, stage, gap, target, now):
+        if stage.exit_reason or not gap <= target or not self._quotes_ready(stage.pair):
+            if stage.exit_candidate_ns:
+                self._drop_exit_confirmation(stage)
+                self._decision(stage.pair, 'exit_confirmation_reset', gap=gap, target=target)
+            return False
+        window = self.config.exit_confirmation_ms * 1_000_000
+        if not stage.exit_candidate_ns:
+            stage.exit_candidate_ns = now
+            deadline = now + window
+            self.clock.set_time_alert_ns(f'etf.exit_confirm.{stage.pair}.{now}', deadline, callback=self._timer_event)
+            self._decision(stage.pair, 'exit_confirmation_started', gap=gap, target=target, deadline_ns=deadline)
+            return False
+        return now - stage.exit_candidate_ns >= window
+
     def _market_changed(self, iid, observe_capture=True):
         if self.stopping:
             return
+        pending = self.entry_band_orders.get(iid)
+        if pending and not (pending.terminal or pending.band_touch_ns):
+            buy = pending.quantity > 0
+            boundary = self._entry_band_boundary(iid, buy, self.clock.timestamp_ns(), buffered=False)
+            market = self.markets[iid]
+            price = market.ask if buy else market.bid
+            if boundary is not None and price > 0 and (price >= boundary if buy else price <= boundary):
+                pending.band_touch_ns = max(market.quote_ns, market.mark_event_ns)
         if not self.ready:
             if self.stages:
                 self._drive()
@@ -946,15 +1010,27 @@ class EtfArbStrategy(LiveStrategy):
             stage = self.stages.get(name)
             fair = self._stage_signal_fair(stage, now) if stage else self._fair(name, now)
             if fair is None:
+                if stage:
+                    self._drop_exit_confirmation(stage)
                 continue
             etf, under = (self.markets[i] for i in self._ids(name))
             if min(etf.bid, etf.ask, under.bid, under.ask) <= 0:
+                if stage:
+                    self._drop_exit_confirmation(stage)
                 continue
             plus, minus = entry_gap(fair, etf, under, 1), entry_gap(fair, etf, under, -1)
             candidate = self.confirmations.get(name)
             side = stage.side if stage else (candidate[0] if candidate else (1 if plus >= minus else -1))
             gap = plus if side > 0 else minus
             entry_allowed = self._entry_gap_allowed(gap)
+            retry = self.execution_retries.get(name)
+            if (retry and retry.price_band_hits and not retry.recovering
+                    and (plus if retry.price_band_side > 0 else minus) < self.config.confirmation_reset_gap
+                    and etf.valid_quote() and under.valid_quote()):
+                retry.price_band_hits.clear()
+                retry.price_band_side = 0
+                self._record('price_band_rearmed', pair=name)
+                self._save()
             if (gap < self.config.confirmation_reset_gap and
                     (candidate or (stage and stage.entry_confirmed)) and
                     all(m.valid_quote() for m in (etf, under))):
@@ -979,9 +1055,9 @@ class EtfArbStrategy(LiveStrategy):
                 if entry_ready:
                     used = sum(abs(q) * max(m.ask, m.mark) for q, m in zip(stage.quantities, (etf, under)))
                     entry_ready = used < stage.budget and self._available_capital() > 0
-                drive |= (stage.phase != 'holding' or bool(stage.exit_reason) or
-                          entry_ready or
-                          exit_gap(fair, etf, under, stage.side) <= target)
+                exit_ready = (not stage.exit_reason and any(stage.quantities) and
+                              self._reversion_ready(stage, exit_gap(stage.fair, etf, under, stage.side), target, now))
+                drive |= stage.phase != 'holding' or bool(stage.exit_reason) or entry_ready or exit_ready
             candidate = self.confirmations.get(name)
             if name in self.confirmed and (candidate[1] != fair or not self._quotes_ready(name) or
                     self._blocked(name, now) or not entry_allowed):
@@ -1059,14 +1135,17 @@ class EtfArbStrategy(LiveStrategy):
             symbol = self._symbol(iid)
             native_config = snapshot.configs.get(symbol, {})
             position = snapshot.positions.get(symbol, {})
-            if int(native_config.get('leverage', 0)) < 1 or native_config.get('marginType') != 'CROSSED':
-                self._decision(name, 'confirmation_failed', reason='native_leverage_or_margin_mode', symbol=symbol)
+            expected = self.config.account_leverage_overrides.get(symbol, self.config.account_leverage)
+            actual = int(native_config.get('leverage', 0))
+            if actual != expected or native_config.get('marginType') != 'CROSSED':
+                self._decision(name, 'confirmation_failed', reason='native_leverage_or_margin_mode',
+                               symbol=symbol, expected_leverage=expected, actual_leverage=actual)
                 self._pause_pair(name, 'native_leverage_or_margin_mode')
                 self._save()
                 return
         leverage = float(self.config.gross_leverage)
         budget = self.capital_state.cash * float(self.config.capital_fraction) * leverage
-        leverages = [min(leverage, float(snapshot.configs[self._symbol(iid)]['leverage'])) for iid in self._ids(name)]
+        leverages = [float(snapshot.configs[self._symbol(iid)]['leverage']) for iid in self._ids(name)]
         limits = []
         for iid in self._ids(name):
             limit = float(snapshot.configs[self._symbol(iid)]['maxNotionalValue'])
@@ -1082,8 +1161,9 @@ class EtfArbStrategy(LiveStrategy):
         budget = min(budget, self.capital_state.cash * float(self.config.capital_fraction) / margin_fraction)
         budget = min([budget] + [limit * sum(unit_values) / value
                                 for limit, value in zip(limits, unit_values) if limit is not None])
-        gross = min(2 * float(self.config.batch_notional), budget,
-                    self._available_capital() / (margin_fraction + 2 * self.config.taker_fee))
+        cash_left, gross_left = self._capital_headroom()
+        gross = min(2 * float(self.config.batch_notional), budget, gross_left,
+                    cash_left / (margin_fraction + 2 * self.config.taker_fee))
         plan = self._pair_plan(name, side, fair, gross, native_limits=limits)
         if plan is None:
             self._decision(name, 'confirmation_failed', reason='depth_size_cost_or_slippage', gross=gross)
@@ -1116,6 +1196,13 @@ class EtfArbStrategy(LiveStrategy):
         limits = stage.native_limits if stage else (native_limits or [None, None])
         if closing:
             signs = [-sign for sign in signs]
+        else:
+            cash_left, gross_left = self._capital_headroom()
+            leverages = stage.native_leverages if stage else [
+                float(self.capital_snapshot.configs[self._symbol(iid)]['leverage']) for iid in ids]
+            gross = min(gross, gross_left)
+            if gross <= 0:
+                return None
         observed_gap = (exit_gap if closing else entry_gap)(fair, *markets, side)
         if (closing and observed_gap > close_target) or (not closing and not self._entry_gap_allowed(observed_gap)):
             return None
@@ -1190,11 +1277,11 @@ class EtfArbStrategy(LiveStrategy):
                              for limit, held, q, fill, m in zip(limits,
                                  [abs(prior[leg]) + self._instrument_quantity(iid, excluding=name, absolute=True)
                                   for leg, iid in enumerate(ids)], map(abs, quantities), fills, markets))
-                leverages = stage.native_leverages if stage else [
-                    min(float(self.config.gross_leverage), float(self.capital_snapshot.configs[self._symbol(iid)]['leverage']))
-                    for iid in ids]
-                valid &= sum(abs(q) * max(fill[0], market.ask, market.mark) * (1 / leverage + 2 * self.config.taker_fee)
-                             for q, fill, market, leverage in zip(quantities, fills, markets, leverages)) <= self._available_capital() + 1e-6
+                notionals = [abs(q) * max(fill[0], market.ask, market.mark)
+                             for q, fill, market in zip(quantities, fills, markets)]
+                valid &= sum(notionals) <= gross_left + 1e-6
+                valid &= sum(value * (1 / leverage + 2 * self.config.taker_fee)
+                             for value, leverage in zip(notionals, leverages)) <= cash_left + 1e-6
             if valid:
                 for iid, q, fill in zip(ids, quantities, fills):
                     if closing and not q:
@@ -1332,7 +1419,7 @@ class EtfArbStrategy(LiveStrategy):
         return self._venue_reason(name, self.clock.timestamp_ns())
 
     # 同一双腿批次只计一次失败，恢复中的失败单独限次。
-    def _execution_failed(self, stage, pending, reason, *, order_id=None, exchange_reason=None):
+    def _execution_failed(self, stage, pending, reason, *, order_id=None, exchange_reason=None, price_band=False):
         now = self.clock.timestamp_ns()
         if pending.action in ('exit', 'exit_repair', 'recovery'):
             if stage.last_failed_exit_batch == pending.batch_id:
@@ -1345,14 +1432,32 @@ class EtfArbStrategy(LiveStrategy):
                          failures=stage.exit_failures, retry_at_ns=stage.next_attempt_ns)
             return
         retry = self.execution_retries.setdefault(stage.pair, ExecutionRetry(self.calendar.next_close(now)))
-        if pending.action == 'entry' and is_market_price_rejection(exchange_reason):
-            retry.band_rejected_at[self._entry_band_side(pending.instrument, pending.quantity > 0)] = now
-            retry.rollback_entry = True
+        rejected_by_band = pending.action == 'entry' and is_market_price_rejection(exchange_reason)
+        band_entry = pending.action == 'entry' and (rejected_by_band or price_band)
+        if band_entry:
+            key = self._entry_band_side(pending.instrument, pending.quantity > 0)
+            retry.band_rejected_at[key] = now
+            retry.price_band_hits[key] = retry.price_band_hits.get(key, 0) + 1
+            retry.price_band_side = stage.side
+            self._record('price_band_entry_recheck', pair=stage.pair, instrument=pending.instrument,
+                         hits=retry.price_band_hits[key])
+            retry.rollback_entry |= rejected_by_band
             self.entry_price_wait[stage.pair] = f'price_band_recheck:{pending.instrument}'
-        if retry.last_failed_batch == pending.batch_id:
+        same_batch = retry.last_failed_batch == pending.batch_id
+        if same_batch and (band_entry or not retry.price_band_only):
             return
         retry.last_failed_batch = pending.batch_id
-        if retry.recovering:
+        if band_entry:
+            retry.recovering = True
+            retry.price_band_only = True
+            retry.recovery_failures = 0
+        elif same_batch:
+            retry.price_band_only = False
+            retry.failures += 1
+        elif retry.recovering:
+            if retry.price_band_only:
+                retry.price_band_only = False
+                retry.failures += 1
             retry.recovery_failures += 1
             if retry.recovery_failures >= 3:
                 retry.halted = True
@@ -1365,12 +1470,13 @@ class EtfArbStrategy(LiveStrategy):
         else:
             retry.failures += 1
             retry.recovering = True
+            retry.price_band_only = False
             retry.recovery_failures = 0
         if not stage.adding_error or stage.adding_error == 'execution_recovery':
             stage.adding_error = 'execution_recovery'
         self._record('execution_failed', pair=stage.pair, action=pending.action, reason=reason,
                      batch_id=pending.batch_id, order=order_id, exchange_reason=exchange_reason,
-                     failures=retry.failures, recovery_failures=retry.recovery_failures,
+                     failures=retry.failures, recovery_failures=retry.recovery_failures, price_band=band_entry,
                      halted=retry.halted, next_attempt_ns=stage.next_attempt_ns)
 
     # 恢复成功后启动交易重试等待，计数跨stage保留。
@@ -1381,18 +1487,20 @@ class EtfArbStrategy(LiveStrategy):
         if self._flat(stage):
             retry.halted = False
         if retry.recovering:
+            price_band_only = retry.price_band_only
             retry.recovering = False
             retry.rollback_entry = False
+            retry.price_band_only = False
             retry.recovery_failures = 0
             now = self.clock.timestamp_ns()
-            if retry.failures >= 3:
+            if not price_band_only and retry.failures >= 3:
                 self._pause_pair(stage.pair, 'execution_retry_limit_review_required')
-            retry.next_attempt_ns = now + min(retry.failures, 2) * 1_000_000_000
+            retry.next_attempt_ns = 0 if price_band_only else now + min(retry.failures, 2) * 1_000_000_000
             stage.next_attempt_ns = retry.next_attempt_ns
             if stage.adding_error == 'execution_recovery':
                 stage.adding_error = ''
             self._record('execution_balanced', pair=stage.pair, failures=retry.failures,
-                         retry_at_ns=retry.next_attempt_ns, paused=stage.pair in self.paused)
+                         retry_at_ns=retry.next_attempt_ns, paused=stage.pair in self.paused, price_band=price_band_only)
             self._save()
         elif retry.failures and stage.pair not in self.paused and not retry.halted:
             retry.failures = 0
@@ -1406,9 +1514,11 @@ class EtfArbStrategy(LiveStrategy):
             if now < retry.reset_ns:
                 continue
             retry.reset_ns = self.calendar.next_close(now)
-            retry.failures = 1 if retry.recovering else 0
+            retry.failures = 1 if retry.recovering and not retry.price_band_only else 0
             if not retry.recovering:
                 retry.next_attempt_ns = 0
+                retry.price_band_hits.clear()
+                retry.price_band_side = 0
             self._record('execution_retry_close_reset', pair=name, recovering=retry.recovering,
                          paused=name in self.paused, next_close_ns=retry.reset_ns)
             changed = True
@@ -1561,7 +1671,16 @@ class EtfArbStrategy(LiveStrategy):
                         leg = 0
                         delta = self._quantity(ids[0], -stage.quantities[1] / stage.hedge_slope) - stage.quantities[0]
                     reduce_only = delta * stage.quantities[leg] < 0 and abs(delta) <= abs(stage.quantities[leg]) + 1e-9
-                    plan = self._single_plan(stage, leg, delta, reducing or reduce_only)
+                    band_repair = retry is not None and retry.price_band_only
+                    plan = None if band_repair and not reduce_only else self._single_plan(stage, leg, delta, reducing or reduce_only)
+                    if not plan and not reduce_only:
+                        other = 1 - leg
+                        held = stage.quantities[other]
+                        target = (-stage.quantities[1] / stage.hedge_slope if other == 0
+                                  else -stage.quantities[0] * stage.hedge_slope)
+                        trim = self._quantity(ids[other], target - held)
+                        if trim * held < 0 and abs(trim) <= abs(held):
+                            plan = self._single_plan(stage, other, trim, True)
                     if plan:
                         stage.phase = 'exit_repair' if reducing else 'repair'
                         quantities, prices = plan
@@ -1577,15 +1696,21 @@ class EtfArbStrategy(LiveStrategy):
             if now < stage.next_attempt_ns:
                 return
         if not quotes_ready:
+            self._drop_exit_confirmation(stage)
             self._add_wait(stage, 'quote_unavailable')
             return
         if fair is None:
+            self._drop_exit_confirmation(stage)
             self._add_wait(stage, 'signal_baseline_unavailable')
             return
         etf, under = (self.markets[i] for i in self._ids(stage.pair))
         target = min(self.config.exit_gap_cap,
                      self.config.exit_gap + ((now - stage.started_ns) // HOUR) * self.config.exit_hour_step)
-        if exit_gap(stage.fair, etf, under, stage.side) <= target:
+        exit_signal = exit_gap(stage.fair, etf, under, stage.side)
+        exit_ready = self._reversion_ready(stage, exit_signal, target, now)
+        if exit_signal <= target:
+            if not exit_ready:
+                return
             plan = self._pair_plan(stage.pair, stage.side, stage.fair, 2 * float(self.config.batch_notional), close_target=target)
             if plan:
                 stage.phase = 'exit'
@@ -1614,10 +1739,10 @@ class EtfArbStrategy(LiveStrategy):
             self._add_wait(stage, 'entry_confirmation_required')
             return
         used = sum(abs(q) * max(m.ask, m.mark) for q, m in zip(stage.quantities, (etf, under)))
-        free = self._available_capital()
+        free, gross_left = self._capital_headroom()
         unit_values = [max(etf.ask, etf.mark), abs(stage.hedge_slope) * max(under.ask, under.mark)]
         margin_fraction = sum(v / lev for v, lev in zip(unit_values, stage.native_leverages)) / sum(unit_values)
-        gross = min(2 * float(self.config.batch_notional), max(0., stage.budget - used),
+        gross = min(2 * float(self.config.batch_notional), max(0., stage.budget - used), gross_left,
                     free / (margin_fraction + 2 * self.config.taker_fee))
         plan = self._pair_plan(stage.pair, stage.side, stage.fair, gross)
         if plan:
@@ -1662,7 +1787,6 @@ class EtfArbStrategy(LiveStrategy):
             return
         stage.phase = 'holding'
         stage.repair_deadline_ns = 0
-        stage.entry_confirmed = False
         self._execution_balanced(stage)
 
     def _exit(self, stage, reason, pause=False):
@@ -1670,6 +1794,7 @@ class EtfArbStrategy(LiveStrategy):
             return
         changed = False
         if not stage.exit_reason or (stage.exit_reason == 'reversion' and reason != 'reversion'):
+            self._drop_exit_confirmation(stage)
             stage.exit_reason = reason
             stage.exit_started_ns = self.clock.timestamp_ns()
             changed = True
@@ -1688,8 +1813,10 @@ class EtfArbStrategy(LiveStrategy):
                       self.config.execution_depth_fraction * sum(q for _, q in book),
                       float(self.config.batch_notional) / max(book[0][0], market.ask, market.mark))
         if not reducing:
-            maximum = min(maximum, self._available_capital() /
-                          (1 / stage.native_leverages[leg] + 2 * self.config.taker_fee) / book[0][0])
+            free, gross_left = self._capital_headroom()
+            risk_price = max(book[0][0], market.ask, market.mark)
+            maximum = min(maximum, gross_left / risk_price, free /
+                          (1 / stage.native_leverages[leg] + 2 * self.config.taker_fee) / risk_price)
             if stage.native_limits[leg] is not None:
                 maximum = min(maximum, max(0., stage.native_limits[leg] / max(book[0][0], market.ask, market.mark) - self._instrument_quantity(iid, absolute=True)))
         theory = stage.fair.price((self.markets[ids[1]].bid + self.markets[ids[1]].ask) / 2)
@@ -1785,7 +1912,7 @@ class EtfArbStrategy(LiveStrategy):
         if stage.pair not in self.stages or self._pending() or self.executing_pair not in (None, stage.pair):
             raise RuntimeError('order submission requires exclusive batch ownership and no pending orders')
         now = self.clock.timestamp_ns()
-        headroom = self._available_capital()
+        headroom, gross_left = self._capital_headroom()
         created = []
         pending = {}
         reductions = []
@@ -1795,6 +1922,14 @@ class EtfArbStrategy(LiveStrategy):
                 continue
             instrument = self.instruments[iid]
             reducing = signed * stage.quantities[leg] < 0 and abs(signed) <= abs(stage.quantities[leg]) + 1e-9
+            price = max(self.markets[iid].ask, self.markets[iid].mark,
+                        expected_prices[leg] if expected_prices and expected_prices[leg] else 0.)
+            limit = stage.native_limits[leg]
+            if not reducing and limit is not None and (self._instrument_quantity(iid, absolute=True) + abs(signed)) * price > limit + 1e-6:
+                stage.next_attempt_ns = now + self.config.retry_interval_ms * 1_000_000
+                self._add_wait(stage, 'native_notional_limit')
+                self._record('submission_notional_block', pair=stage.pair, instrument=str(iid), limit=limit)
+                return
             net = self._instrument_quantity(iid)
             kwargs = dict(instrument_id=iid, order_side=OrderSide.BUY if signed > 0 else OrderSide.SELL,
                           quantity=instrument.make_qty(abs(signed)),
@@ -1803,17 +1938,17 @@ class EtfArbStrategy(LiveStrategy):
             order = self.order_factory.market(**kwargs)
             pending[str(order.client_order_id)] = Pending(stage.pair, str(iid), leg, signed, now, action,
                 expected_price=expected_prices[leg] if expected_prices else None,
-                reserved_margin=0. if reducing else margin_with_fees(signed,
-                    max(self.markets[iid].ask, self.markets[iid].mark,
-                        expected_prices[leg] if expected_prices and expected_prices[leg] else 0.),
-                    stage.native_leverages[leg], self.config.taker_fee))
+                reserved_margin=0. if reducing else margin_with_fees(signed, price, stage.native_leverages[leg], self.config.taker_fee),
+                reserved_notional=0. if reducing else abs(signed) * price)
             created.append(order)
             reductions.append(reducing)
         if not created:
             stage.next_attempt_ns = now + self.config.retry_interval_ms * 1_000_000
             return
-        required = sum(entry.reserved_margin for entry in pending.values())
-        if required > headroom + 1e-6:
+        if action == 'entry' and len(pending) != 2:
+            raise RuntimeError('ETF entry requires two executable legs')
+        if (sum(entry.reserved_margin for entry in pending.values()) > headroom + 1e-6 or
+                sum(entry.reserved_notional for entry in pending.values()) > gross_left + 1e-6):
             stage.next_attempt_ns = now + self.config.retry_interval_ms * 1_000_000
             self._add_wait(stage, 'local_capital_reservation_insufficient')
             return
@@ -1822,12 +1957,16 @@ class EtfArbStrategy(LiveStrategy):
         for entry in pending.values():
             entry.batch_id = str(created[0].client_order_id)
         self.orders.update(pending)
+        if action == 'entry':
+            self.entry_band_orders = {self._ids(stage.pair)[entry.leg]: entry for entry in pending.values()}
         self.executing_pair = stage.pair
         self.execution_revision += 1
         saved = self._save()
         if not saved and not all(reductions):
             for order in created:
                 self.orders.pop(str(order.client_order_id))
+            if action == 'entry':
+                self.entry_band_orders.clear()
             self._drive()
             return
         self.batch_awaiting_completion = True
@@ -1887,6 +2026,10 @@ class EtfArbStrategy(LiveStrategy):
                      expected_price=pending.expected_price,
                      slippage_bps=(float(event.last_px) / pending.expected_price - 1) * math.copysign(10000, signed)
                                   if pending.expected_price else None)
+        if pending.terminal:
+            self.ws_order_terminals.pop(key, None)
+        elif pending.unresolved and self._settle_ws_terminal(key):
+            return
         self._drive()
 
     @guarded_callback
@@ -1898,10 +2041,18 @@ class EtfArbStrategy(LiveStrategy):
             return
         reason = getattr(event, 'reason', '')
         if type(event).__name__ in ('OrderCanceled', 'OrderExpired'):
+            pending.venue_terminal_seen = True
+            key = str(event.client_order_id)
+            if self._settle_ws_terminal(key):
+                return
             pending.unresolved = True
-            pending.checked_ns = 0
-            self._record('order_unresolved', pair=stage.pair, order=str(event.client_order_id), reason=reason)
+            self._record('order_unresolved', pair=stage.pair, order=key, reason=reason)
             self._save()
+            if self.event_loop is None:
+                self._query_terminal_if_needed(key)
+            else:
+                # 同一WS回报的原生累计量可在本次owner调度中到达。
+                self.event_loop.call_soon(self._query_terminal_if_needed, key)
             return
         pending.terminal = True
         self._record('order_terminal', pair=stage.pair, order=str(event.client_order_id), event=type(event).__name__,
@@ -1923,6 +2074,40 @@ class EtfArbStrategy(LiveStrategy):
                          exchange_time_ns=event.ts_event, init_ns=event.ts_init)
 
     @guarded_callback
+    def _receive_ws_terminal(self, resolution: OrderResolution):
+        pending = self.orders.get(resolution.client_order_id)
+        if not self.stopping and pending and not pending.terminal and not pending.ws_terminal_conflict:
+            old = self.ws_order_terminals.get(resolution.client_order_id)
+            if old is not None and old != resolution:
+                self.ws_order_terminals.pop(resolution.client_order_id)
+                pending.unresolved = True
+                pending.ws_terminal_conflict = True
+                self._record('order_ws_terminal_conflict', pair=pending.pair, order=resolution.client_order_id)
+                self._query_pending(resolution.client_order_id, pending, self.clock.timestamp_ns(), immediate=True)
+                return
+            self.ws_order_terminals[resolution.client_order_id] = resolution
+            self._settle_ws_terminal(resolution.client_order_id)
+
+    def _settle_ws_terminal(self, key):
+        resolution = self.ws_order_terminals.get(key)
+        pending = self.orders.get(key)
+        if resolution is None or pending is None or pending.terminal:
+            return False
+        order = self.cache.order(ClientOrderId(key))
+        if (order is None or not order.is_closed or order.venue_order_id is None
+                or order.venue_order_id.value != resolution.venue_order_id
+                or abs(Decimal(str(pending.filled)) - resolution.filled) > Decimal('0.000000001')):
+            return False
+        self._receive_order_resolution(resolution)
+        return True
+
+    @guarded_callback
+    def _query_terminal_if_needed(self, key):
+        pending = self.orders.get(key)
+        if not self.stopping and pending and not pending.terminal and not self._settle_ws_terminal(key):
+            self._query_pending(key, pending, self.clock.timestamp_ns(), immediate=True)
+
+    @guarded_callback
     def _receive_order_resolution(self, resolution: OrderResolution):
         self._assert_thread()
         if self.stopping:
@@ -1937,11 +2122,22 @@ class EtfArbStrategy(LiveStrategy):
             return
         pending.unresolved = False
         pending.terminal = True
+        native = self.ws_order_terminals.pop(resolution.client_order_id, None)
+        expiry_reason = resolution.expiry_reason
+        expiry_ns = resolution.exchange_ns
+        if native and native.filled == resolution.filled and native.status == resolution.status:
+            expiry_reason = native.expiry_reason
+            expiry_ns = native.exchange_ns
+        price_band = (expiry_reason == '9' and pending.band_touch_ns > 0
+                      and (pending.band_touch_ns + 500_000) // 1_000_000 <= expiry_ns // 1_000_000)
         stage = self.stages[pending.pair]
         if pending.filled < abs(pending.quantity) - 1e-9 and pending.action != 'recovery':
-            self._execution_failed(stage, pending, 'native_' + resolution.status.lower(), order_id=resolution.client_order_id)
+            self._execution_failed(stage, pending, 'native_' + resolution.status.lower(),
+                                   order_id=resolution.client_order_id,
+                                   price_band=price_band)
         self._record('order_resolved', pair=stage.pair, order=resolution.client_order_id,
-                     status=resolution.status, filled=str(resolution.filled))
+                     status=resolution.status, filled=str(resolution.filled), source=resolution.source,
+                     expiry_reason=expiry_reason, exchange_ns=expiry_ns, band_touch_ns=pending.band_touch_ns)
         self._save()
         self._drive()
 
@@ -1964,6 +2160,30 @@ class EtfArbStrategy(LiveStrategy):
             pending = self.orders.get(str(event.client_order_id))
             if pending and not pending.terminal:
                 pending.unresolved = True
+
+    def _query_pending(self, key, pending, now, immediate=False):
+        urgent = immediate or pending.venue_terminal_seen
+        interval = (250_000_000 * pending.resolution_attempts
+                    if urgent and pending.resolution_attempts in (1, 2) else None)
+        alert = pending.poll(pending.sent_ns, now, 0 if urgent else self.config.order_timeout_ms * 1_000_000, interval)
+        if alert is None:
+            return
+        pending.unresolved = True
+        if alert:
+            pending.alerted = True
+            self._record('order_resolution_alert', pair=pending.pair, order=key,
+                         age_ms=(now - pending.sent_ns) / 1e6)
+            if self.notifier:
+                try:
+                    self.notifier.send(f'{self.id}:{key}:unresolved',
+                                       f'ETF套利 · {pending.pair} · 订单核单超过60秒\n订单 {key}\n保留在途状态与资金预留，请核查')
+                except Exception as exc:
+                    self.notification_error = f'order_alert:{type(exc).__name__}'
+            self._save()
+        order = self.cache.order(ClientOrderId(key))
+        if order is not None:
+            self.query_order(order, client_id=self.exec_client)
+        self._add_wait(self.stages[pending.pair], 'order_resolution_pending')
 
     def _watchdog(self, _event):
         self._assert_thread()
@@ -1997,25 +2217,7 @@ class EtfArbStrategy(LiveStrategy):
         for key, pending in list(self.orders.items()):
             if pending.terminal:
                 continue
-            alert = pending.poll(pending.sent_ns, now, self.config.order_timeout_ms * 1_000_000)
-            if alert is None:
-                continue
-            pending.unresolved = True
-            if alert:
-                pending.alerted = True
-                self._record('order_resolution_alert', pair=pending.pair, order=key,
-                             age_ms=(now - pending.sent_ns) / 1e6)
-                if self.notifier:
-                    try:
-                        self.notifier.send(f'{self.id}:{key}:unresolved',
-                                           f'ETF套利 · {pending.pair} · 订单核单超过60秒\n订单 {key}\n保留在途状态与资金预留，请核查')
-                    except Exception as exc:
-                        self.notification_error = f'order_alert:{type(exc).__name__}'
-                self._save()
-            order = self.cache.order(ClientOrderId(key))
-            if order is not None:
-                self.query_order(order, client_id=self.exec_client)
-            self._add_wait(self.stages[pending.pair], 'order_resolution_pending')
+            self._query_pending(key, pending, now)
         for name, retry in list(self.execution_retries.items()):
             if (retry.next_attempt_ns and now >= retry.next_attempt_ns and not retry.recovering and
                     not retry.halted and name not in self.paused and now >= self.capital_retry_ns):
@@ -2189,7 +2391,11 @@ class EtfArbStrategy(LiveStrategy):
                      duration_ms=(self.clock.timestamp_ns() - stage.started_ns) / 1e6, paused=stage.pause_after_exit)
         self.stages.pop(stage.pair)
         self._drop_entry_confirmation(stage.pair)
+        self._drop_exit_confirmation(stage)
         removed = {key for key, order in self.orders.items() if order.pair == stage.pair}
+        for key in removed:
+            self.ws_order_terminals.pop(key, None)
+        self.entry_band_orders = {iid: order for iid, order in self.entry_band_orders.items() if order.pair != stage.pair}
         self.orders = {key: order for key, order in self.orders.items() if key not in removed}
         self.seen_fills = {fill for fill in self.seen_fills if fill[0] not in removed}
         if self.executing_pair == stage.pair:
@@ -2298,6 +2504,7 @@ class EtfArbStrategy(LiveStrategy):
                 if name not in self.pairs or saved['pair'] != name:
                     raise RuntimeError('recovered pair absent from configuration')
                 self.stages[name] = Stage(**saved)
+                self.stages[name].exit_candidate_ns = 0
                 # 旧检查点已持仓的阶段沿用原有阶段，避免恢复后重复开仓提醒。
                 self.stages[name].open_notified |= any(saved['quantities']) or bool(saved.get('fees'))
             self.executing_pair = payload.get('executing_pair') if payload['version'] == 2 else next(iter(self.stages), None)
@@ -2327,6 +2534,9 @@ class EtfArbStrategy(LiveStrategy):
                         raise RuntimeError('recovered order has no matching stage')
                     owners.add(owner)
                     self.orders[key] = Pending(**saved)
+                    if 'reserved_notional' not in saved:
+                        leg = self.orders[key]
+                        leg.reserved_notional = leg.reserved_margin * self.stages[owner].native_leverages[leg.leg]
                     self.orders[key].terminal = False
                     self.orders[key].unresolved = True
                     self.orders[key].checked_ns = 0
@@ -2350,6 +2560,8 @@ class EtfArbStrategy(LiveStrategy):
         self.stopping = True
         if self.msgbus.is_subscribed(f'events.order_resolution.{self.id}', self._receive_order_resolution):
             self.msgbus.unsubscribe(f'events.order_resolution.{self.id}', self._receive_order_resolution)
+        if self.msgbus.is_subscribed(f'events.order_ws_terminal.{self.id}', self._receive_ws_terminal):
+            self.msgbus.unsubscribe(f'events.order_ws_terminal.{self.id}', self._receive_ws_terminal)
         self.background_stop.set()
         for name in list(self.clock.timer_names):
             if name.startswith('etf.'):

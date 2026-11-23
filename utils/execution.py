@@ -9,6 +9,10 @@ class OrderResolution:
     client_order_id: str
     status: str
     filled: Decimal
+    source: str = 'rest'
+    venue_order_id: str | None = None
+    expiry_reason: str | None = None
+    exchange_ns: int = 0
 
 
 @dataclass(kw_only=True)
@@ -17,9 +21,10 @@ class OrderCheck:
     resolution_attempts: int = 0
     alert_ns: int = 0
 
-    def poll(self, sent_ns: int, now: int, timeout_ns: int = 0) -> bool | None:
+    def poll(self, sent_ns: int, now: int, timeout_ns: int = 0, interval_ns: int | None = None) -> bool | None:
         """None 表示继续等待，布尔值表示可以核单及是否同时告警。"""
-        if now - sent_ns < timeout_ns or now - self.checked_ns < retry_delay_ns(self.resolution_attempts + 1):
+        delay = retry_delay_ns(self.resolution_attempts + 1) if interval_ns is None else interval_ns
+        if now - sent_ns < timeout_ns or now - self.checked_ns < delay:
             return None
         self.checked_ns = now
         self.resolution_attempts += 1

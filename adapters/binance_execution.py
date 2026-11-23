@@ -1,17 +1,24 @@
 """保留未知订单，查询真实成交后再经NT报告链路更新订单和持仓。"""
+from asyncio import get_running_loop
 from decimal import Decimal
 import re
+from time import monotonic_ns
+from typing import Any
 
-from nautilus_trader.adapters.binance.common.enums import BinanceKeyType
+import msgspec
+from nautilus_trader.adapters.binance.common.enums import BinanceExecutionType, BinanceKeyType, BinanceOrderStatus, BinanceOrderType
+from nautilus_trader.adapters.binance.common.symbol import BinanceSymbol
 from nautilus_trader.adapters.binance.factories import (
     BinanceLiveExecClientFactory, _resolve_environment, get_api_key, get_api_secret,
     get_cached_binance_http_client, get_cached_binance_futures_instrument_provider, get_ws_base_url,
 )
 from nautilus_trader.adapters.binance.futures.execution import BinanceFuturesExecutionClient
+from nautilus_trader.adapters.binance.futures.schemas.user import BinanceFuturesOrderData, BinanceFuturesOrderUpdateMsg
 from nautilus_trader.adapters.binance.http.error import BinanceError
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.execution.reports import OrderStatusReport
 from nautilus_trader.model.enums import OrderStatus
+from nautilus_trader.model.identifiers import ClientOrderId
 from nautilus_trader.model.objects import Quantity
 
 from utils.execution import OrderResolution, uncertain_order_error
@@ -24,6 +31,14 @@ def is_market_price_rejection(reason):
     return bool(_MARKET_PRICE_REASON.search(str(reason)))
 
 
+class FuturesOrderData(BinanceFuturesOrderData):
+    er: Any = None
+
+
+class FuturesOrderUpdate(BinanceFuturesOrderUpdateMsg):
+    o: FuturesOrderData
+
+
 class ConfirmedBinanceFuturesClient(BinanceFuturesExecutionClient):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -32,6 +47,58 @@ class ConfirmedBinanceFuturesClient(BinanceFuturesExecutionClient):
         self.submit_errors = {}
         self.native_submit_methods = self._submit_order_method
         self._submit_order_method = {kind: self._submit_with_error for kind in self.native_submit_methods}
+        self._decoder_futures_order_update = msgspec.json.Decoder(FuturesOrderUpdate)
+        self.order_query_retry_ns = 0
+
+    def _handle_order_trade_update(self, raw: bytes) -> None:
+        update = self._decoder_futures_order_update.decode(raw).o
+        if self._use_trade_lite and update.x == BinanceExecutionType.TRADE:
+            return
+        if (update.o == BinanceOrderType.MARKET and update.x in (BinanceExecutionType.CANCELED, BinanceExecutionType.EXPIRED)
+                and update.X in (BinanceOrderStatus.CANCELED, BinanceOrderStatus.EXPIRED, BinanceOrderStatus.EXPIRED_IN_MATCH)
+                and update.c and update.i > 0):
+            try:
+                self._publish_ws_terminal(update)
+            except Exception as exc:
+                self._log.warning(f'ORDER_WS_TERMINAL_UNAVAILABLE client_order_id={update.c} error={type(exc).__name__}')
+        update.handle_order_trade_update(self)
+
+    def _publish_ws_terminal(self, update):
+        order = self._cache.order(ClientOrderId(update.c))
+        filled = Decimal(update.z)
+        if (order is not None and str(BinanceSymbol(order.instrument_id.symbol.value)) == update.s
+                and (order.venue_order_id is None or order.venue_order_id.value == str(update.i))
+                and filled.is_finite() and 0 <= filled <= order.quantity.as_decimal()):
+            expiry = str(update.er) if type(update.er) in (int, str) else None
+            resolution = OrderResolution(update.c, update.X.name, filled, 'websocket', str(update.i),
+                                         expiry, update.T * 1_000_000)
+            topic = f'events.order_ws_terminal.{order.strategy_id}'
+            try:
+                on_owner = get_running_loop() is self._loop
+            except RuntimeError:
+                on_owner = False
+            if on_owner:
+                self._msgbus.publish(topic, resolution)
+            else:
+                self._loop.call_soon_threadsafe(self._msgbus.publish, topic, resolution)
+
+    def _log_order_query_error(self, command, exc, started, operation):
+        status = getattr(exc, 'status', None) if isinstance(exc, BinanceError) else None
+        raw = getattr(exc, 'message', None) if isinstance(exc, BinanceError) else None
+        detail = raw if isinstance(raw, dict) else {}
+        code = detail.get('code')
+        message = ' '.join(str(detail.get('msg', '')).split())[:250]
+        if status in (418, 429):
+            headers = getattr(exc, 'headers', None) or {}
+            retry_after = next((value for key, value in headers.items() if key.lower() == 'retry-after'), None)
+            try:
+                delay = max(1, int(retry_after))
+            except (ValueError, TypeError):
+                delay = 120 if status == 418 else 60
+            self.order_query_retry_ns = max(self.order_query_retry_ns, monotonic_ns() + delay * 1_000_000_000)
+        self._log.warning(f'ORDER_QUERY_UNRESOLVED operation={operation} client_order_id={command.client_order_id} '
+                          f'venue_order_id={command.venue_order_id} error={type(exc).__name__} http_status={status} '
+                          f'binance_code={code} elapsed_ms={(monotonic_ns() - started) / 1e6:.1f} message={message!r}')
 
     async def _submit_with_error(self, order, position_side, price_match, close_position):
         try:
@@ -58,6 +125,9 @@ class ConfirmedBinanceFuturesClient(BinanceFuturesExecutionClient):
 
     async def generate_order_status_report(self, command):
         # 查询失败保持未知，禁止使用NT查询重试耗尽后生成拒单的路径。
+        if monotonic_ns() < self.order_query_retry_ns:
+            return None
+        started = monotonic_ns()
         try:
             row = await self._http_account.query_order(
                 symbol=command.instrument_id.symbol.value,
@@ -70,7 +140,7 @@ class ConfirmedBinanceFuturesClient(BinanceFuturesExecutionClient):
                 enum_parser=self._enum_parser, treat_expired_as_canceled=self._treat_expired_as_canceled,
                 ts_init=self._clock.timestamp_ns())
         except Exception as exc:
-            self._log.warning(f'ORDER_QUERY_UNRESOLVED client_order_id={command.client_order_id} error={type(exc).__name__}')
+            self._log_order_query_error(command, exc, started, 'order_status')
             return None
 
     async def _query_order(self, command):
@@ -78,6 +148,7 @@ class ConfirmedBinanceFuturesClient(BinanceFuturesExecutionClient):
         if key in self.order_queries:
             return
         self.order_queries.add(key)
+        started = monotonic_ns()
         try:
             report = await self.generate_order_status_report(command)
             if report is None:
@@ -117,7 +188,7 @@ class ConfirmedBinanceFuturesClient(BinanceFuturesExecutionClient):
             self.submit_errors.pop(command.client_order_id, None)
         except Exception as exc:
             self.last_reconciliation_error = type(exc).__name__
-            self._log.warning(f'ORDER_RECONCILIATION_PENDING client_order_id={command.client_order_id} error={type(exc).__name__}')
+            self._log_order_query_error(command, exc, started, 'order_fills')
         finally:
             self.order_queries.discard(key)
 

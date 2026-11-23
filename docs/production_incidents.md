@@ -64,4 +64,6 @@ NT kernel停止trader后只等待timeout_post_stop，Strategy的market_exit还�
 
 ## 归档与审核证据
 
+2026-11-23 北京时间21:55，NVDL/NVDA第7批的NVDL市价单在同一毫秒部分成交5.90张并过期，盘口在撮合前从标记价上方2.617%升到3.017%。NT收到终态后等待1秒查询，首次REST失败后隔2秒重试，3.10秒确认，4.50秒获得重新尝试资格。原日志只有`BinanceClientError`，无法还原第一笔REST的错误码。后续从同一原生WS终态取得累计成交量与NT账本比对，缺失或冲突立即查原单，记录REST状态码和币安错误码。明确的价格带事件先修复，恢复后等新对手价或标记价继续。
+
 本轮本地重构证据保存在`strategies/etf_arb/research/runtime_refactor_20261117/`。包含设计讨论、候选源码SHA256、NT真实LiveClock/sandbox故障注入、行情压力测试和Claude审核结果。历史操作说明移到`legacy/docs/`，当前规则由项目skills和ETF OPERATIONS维护。

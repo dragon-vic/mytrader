@@ -12,7 +12,7 @@ class CapitalState:
 
 
 def portfolio_risk(stages, markets, pairs):
-    pnl, margin = 0., 0.
+    pnl, margin, gross = 0., 0., 0.
     for stage in stages.values():
         pair = pairs[stage.pair]
         for quantity, average, iid, leverage in zip(stage.quantities, stage.average_prices,
@@ -21,21 +21,27 @@ def portfolio_risk(stages, markets, pairs):
                 continue
             market = markets[iid]
             if min(market.bid, market.ask) <= 0:
-                return float('-inf'), float('inf')
+                return float('-inf'), float('inf'), float('inf')
             price = market.bid if quantity > 0 else market.ask
             pnl += quantity * (price - average)
-            margin += abs(quantity) * max(average, market.ask, market.mark) / leverage
-    return pnl, margin
+            notional = abs(quantity) * max(average, market.ask, market.mark)
+            margin += notional / leverage
+            gross += notional
+    return pnl, margin, gross
 
 
-def capital_headroom(capital, stages, orders, markets, pairs, realized, fees, fraction):
+def capital_headroom(capital, stages, orders, markets, pairs, realized, fees, fraction, gross_leverage):
     if capital is None:
-        return 0.
-    pnl, margin = portfolio_risk(stages, markets, pairs)
+        return 0., 0.
+    pnl, margin, gross = portfolio_risk(stages, markets, pairs)
     equity = capital.cash + realized - capital.realized - (fees - capital.fees) + pnl - capital.pnl
-    reserved = sum(p.reserved_margin * max(0., 1 - p.filled / abs(p.quantity))
-                   for p in orders.values() if not p.terminal)
-    return max(0., equity * fraction - margin - reserved)
+    for order in orders.values():
+        if not order.terminal:
+            remaining = max(0., 1 - order.filled / abs(order.quantity))
+            margin += order.reserved_margin * remaining
+            gross += order.reserved_notional * remaining
+    usable = equity * fraction
+    return max(0., usable - margin), max(0., usable * gross_leverage - gross)
 
 
 def account_fill(stage, leg, signed, price, fee):

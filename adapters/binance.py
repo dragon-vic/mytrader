@@ -111,14 +111,19 @@ def futures_margin_types(cfg: dict[str, Any]) -> dict[BinanceSymbol, BinanceFutu
 # 从 set 配置为每个 Binance futures symbol 设置 NT 原生初始杠杆。
 def futures_leverages(cfg: dict[str, Any]) -> dict[BinanceSymbol, int] | None:
     leverage = cfg.get("leverage")
+    overrides = cfg.get("leverage_overrides", {})
+    symbols = {market["raw_symbol"] for market in cfg["markets"]}
+    if (not isinstance(overrides, dict) or any(symbol not in symbols for symbol in overrides)
+            or any(type(value) is not int or value <= 0 for value in overrides.values())
+            or (overrides and (leverage is None or cfg["markets_all"]))):
+        raise ValueError("binance leverage_overrides requires configured symbols and positive integer leverage")
     if leverage is None or cfg["markets_all"]:
         return None
     value = int(leverage)
     if value <= 0:
         raise ValueError("binance futures leverage must be positive")
     return {
-        BinanceSymbol(market["raw_symbol"]): value
-        for market in cfg["markets"]
+        BinanceSymbol(symbol): overrides.get(symbol, value) for symbol in sorted(symbols)
     }
 
 
