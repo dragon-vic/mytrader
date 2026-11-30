@@ -33,10 +33,15 @@ from utils.runtime_lock import RuntimeLock
 from .recorder import EventRecorder
 from .close_reference import read_cache, refresh as refresh_references
 from utils.state import read_state, write_state
-from .capital import CapitalState, account_fill, capital_headroom, portfolio_risk
+from .capital import CapitalState, account_capital, account_fill, capital_headroom, external_risk, portfolio_risk
 from .special_events import VenueMonitor, load_events, specification
+from .subscription_focus import RETAIN_GAP, STREAMS, SubscriptionFocus, plan as focus_plan
 
 ENTRY_MARK_MAX_AGE_NS = 2_500_000_000
+
+
+class AccountSnapshotBehindFills(RuntimeError):
+    pass
 
 
 @dataclass
@@ -227,6 +232,20 @@ class EtfArbStrategy(LiveStrategy):
         self.venue_recovered_ns = {}
         self.events = ()
         self.pair_epochs = {name: 0 for name in self.pairs}
+        # 外部持仓/挂单隔离独立于人工及重试暂停；键为合约字符串。
+        self.external: dict[str, dict] = {}
+        self.external_pairs: set[str] = set()
+        self.external_positions = {}
+        self.external_checked_ns = 0
+        self.capital_refresh_due_ns = 0
+        self.capital_stale_retries = 0
+        self.instrument_keys = {str(iid): iid for iid in self.markets}
+        self.stop_requested = False
+        self.focus = SubscriptionFocus(config.entry_gap)
+        self.focus_floor_ns = {}
+        self.focus_prior = {}
+        self.focus_restoring = False
+        self.focus_deferred = None
 
     def on_start(self):
         self.bind_owner()
@@ -305,11 +324,7 @@ class EtfArbStrategy(LiveStrategy):
         self.venue_monitor.worker.start()
         self.bootstrap_remaining = set(self.markets) if self.config.bootstrap else set()
         for iid in self.markets:
-            self.subscribe_quote_ticks(iid, client_id=self.data_client)
-            self.subscribe_order_book_deltas(iid, BookType.L2_MBP, depth=5,
-                                             client_id=self.data_client, params={'update_speed': 100})
-            self.subscribe_data(DataType(BinanceFuturesMarkPriceUpdate, metadata={'instrument_id': iid}),
-                                client_id=self.data_client)
+            self._subscribe_market(iid)
             bar_type = BarType.from_str(f'{iid}-1-MINUTE-LAST-EXTERNAL')
             self.subscribe_bars(bar_type, client_id=self.data_client)
         self._pump_bootstrap(now)
@@ -417,6 +432,7 @@ class EtfArbStrategy(LiveStrategy):
         self.capital_purpose = purpose
         self.capital_event_pair = pair
         self.capital_request_revision = self.execution_revision
+        self.capital_refresh_due_ns = 0
         self.capital_reader.request(self.capital_token)
         self._record('capital_requested', token=self.capital_token, purpose=purpose)
 
@@ -439,28 +455,33 @@ class EtfArbStrategy(LiveStrategy):
                     error = 'native_account_symbols_missing:' + ','.join(missing)
             if error:
                 snapshot = None
-            if error is None and self.capital_purpose == 'new_stage':
-                stable = not self._pending() and self.execution_revision == self.capital_request_revision
-                matches = True
-                for iid in self.markets:
-                    position = snapshot.positions.get(self._symbol(iid), {})
-                    matches &= abs(float(position.get('positionAmt', 0)) - self._instrument_quantity(iid)) < float(self.instruments[iid].size_increment) / 2
-                    matches &= not float(position.get('openOrderInitialMargin', 0))
-                if not stable or not matches:
+            if error is None:
+                # 读取期间有本策略提交、成交或在途单时，快照可能早于本地记账，整份丢弃后重读。
+                if self._pending() or self.execution_revision != self.capital_request_revision:
                     self.capital_snapshot = None
-                    if stable and not matches:
-                        self.capital_error = 'native_positions_or_orders_unreconciled'
-                        self.capital_retry_ns = self.clock.timestamp_ns() + 5_000_000_000
-                    self._record('capital_snapshot_discarded', reason='orders_or_positions_changed_during_read')
+                    self._record('capital_snapshot_discarded', reason='orders_or_positions_changed_during_read',
+                                 purpose=self.capital_purpose)
                     continue
-                pnl, margin, _ = portfolio_risk(self.stages, self.markets, self.pairs)
-                if not math.isfinite(pnl + margin):
-                    snapshot, error = None, 'capital_market_price_unavailable'
-                else:
-                    owned = {iid for stage in self.stages.values() for iid in self._ids(stage.pair)}
-                    credit = sum(float(snapshot.positions.get(self._symbol(iid), {}).get('initialMargin', 0)) for iid in owned)
-                    self.capital_state = CapitalState(snapshot.available + min(credit, margin), pnl,
-                                                      self.realized_pnl, self.fees, snapshot.received_ns)
+                try:
+                    owned_changed = self._reconcile_external(snapshot)
+                    self.capital_stale_retries = 0
+                    error = self._update_capital(snapshot, owned_changed)
+                except AccountSnapshotBehindFills as exc:
+                    self.capital_state = self.capital_snapshot = None
+                    self.capital_error = 'native_account_behind_fills'
+                    self.capital_stale_retries += 1
+                    delay = 100_000_000 if self.capital_stale_retries <= 5 else 5_000_000_000
+                    self.capital_refresh_due_ns = self.clock.timestamp_ns() + delay
+                    self.capital_retry_ns = self.capital_refresh_due_ns
+                    self._record('capital_snapshot_discarded', reason=self.capital_error,
+                                 instruments=str(exc), retry_ns=self.capital_refresh_due_ns,
+                                 attempts=self.capital_stale_retries)
+                    continue
+                except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+                    self.capital_state = None
+                    error = f'native_account_invalid:{type(exc).__name__}'
+                if error:
+                    snapshot = None
             self.capital_snapshot, self.capital_error = snapshot, error
             if error:
                 self.capital_retry_ns = self.clock.timestamp_ns() + 5_000_000_000
@@ -470,12 +491,19 @@ class EtfArbStrategy(LiveStrategy):
                 self._record('capital_updated', token=token, available=snapshot.available, wallet=snapshot.wallet,
                              requested_ns=snapshot.requested_ns, received_ns=snapshot.received_ns)
                 stage = self.stages.get(self.capital_event_pair)
-                if self.capital_purpose == 'event_reconciliation':
+                if self.capital_purpose != 'new_stage':
                     self.capital_snapshot = None
                 if self.capital_purpose == 'event_reconciliation' and stage and not self._pending():
                     if self._has_shared_position(stage.pair):
                         self._pause_pair(stage.pair, 'shared_event_position_review_required')
                         stage.adding_error = 'shared_event_position_review_required'
+                        self.capital_retry_ns = self.clock.timestamp_ns() + 30_000_000_000
+                        self._save()
+                        continue
+                    # 单位重建后的账户净仓无法拆分本阶段与外部数量，不猜测归属。
+                    if any(str(iid) in self.external for iid in self._ids(stage.pair)):
+                        self._pause_pair(stage.pair, 'external_event_position_review_required')
+                        stage.adding_error = 'external_event_position_review_required'
                         self.capital_retry_ns = self.clock.timestamp_ns() + 30_000_000_000
                         self._save()
                         continue
@@ -505,13 +533,216 @@ class EtfArbStrategy(LiveStrategy):
                 self._confirm(name)
         self._drive()
 
+    def _update_capital(self, snapshot, owned_changed):
+        if owned_changed:
+            # 已有阶段的合约出现外部变化时，本轮快照只用于隔离，下轮按已登记外部数量计资金。
+            return 'external_exposure_changed_on_owned_instrument'
+        if any(self.pair_epochs[s.pair] > s.reconciled_epoch_ns for s in self.stages.values()):
+            return 'event_position_reconciliation_pending' if self.capital_purpose == 'new_stage' else None
+        pnl, margin, _ = portfolio_risk(self.stages, self.markets, self.pairs)
+        owned = {iid for stage in self.stages.values() for iid in self._ids(stage.pair)}
+        cash, value, fixed_margin, fixed_gross = account_capital(
+            snapshot, {self._symbol(iid): iid for iid in self.markets}, owned, margin,
+            self.external_positions, self.markets)
+        if not math.isfinite(pnl + margin + cash + value):
+            return 'capital_market_price_unavailable'
+        self.capital_state = CapitalState(cash, pnl, self.realized_pnl, self.fees, snapshot.received_ns,
+                                          value, fixed_margin, fixed_gross)
+        return None
+
+    # 稳定快照中账户净仓减去全部阶段虚拟数量即外部数量，挂单保证金和外来缓存订单视为外部挂单。
+    def _reconcile_external(self, snapshot):
+        now = self.clock.timestamp_ns()
+        owned = {iid for stage in self.stages.values() for iid in self._ids(stage.pair)}
+        waiting = {iid for stage in self.stages.values() if self.pair_epochs[stage.pair] > stage.reconciled_epoch_ns
+                   for iid in self._ids(stage.pair)}
+        updates, behind = [], []
+
+        def validate(row, leverage):
+            amount = Decimal(str(row['positionAmt']))
+            if (not amount.is_finite() or not math.isfinite(float(amount))
+                    or not math.isfinite(leverage) or leverage <= 0):
+                raise ValueError('invalid native external quantity or leverage')
+            for field in ('initialMargin', 'openOrderInitialMargin', 'unrealizedProfit', 'notional', 'entryPrice'):
+                if not math.isfinite(float(row.get(field) or 0)):
+                    raise ValueError(f'invalid native external {field}')
+            return amount
+
+        # 先校验整份更新，坏行不能使外部记录、派生暂停集合和资金账处于不同版本。
+        for iid in self.markets:
+            if iid in waiting:
+                continue
+            symbol = self._symbol(iid)
+            row = snapshot.positions[symbol]
+            leverage = float(snapshot.configs[symbol]['leverage'])
+            amount = validate(row, leverage)
+            quantity = float(amount - Decimal(str(self._instrument_quantity(iid))))
+            if not math.isfinite(quantity):
+                raise ValueError('invalid native external quantity difference')
+            stamp = int(row.get('updateTime') or 0)
+            last_fill_ms = self.markets[iid].last_fill_ns // 1_000_000
+            if (stamp and last_fill_ms and stamp < last_fill_ms
+                    and abs(quantity - self._external_quantity(iid)) >= float(self.instruments[iid].size_increment) / 2):
+                behind.append(str(iid))
+            orders = float(row.get('openOrderInitialMargin') or 0) > 0 or bool(self._foreign_orders(iid))
+            updates.append((str(iid), quantity, orders, row, leverage))
+        for key, record in list(self.external.items()):
+            row = None if key in self.instrument_keys else snapshot.positions.get(record['symbol'])
+            if row is not None:
+                leverage = float(snapshot.configs[record['symbol']]['leverage'])
+                amount = validate(row, leverage)
+                updates.append((key, float(amount), float(row.get('openOrderInitialMargin') or 0) > 0, row, leverage))
+        if behind:
+            raise AccountSnapshotBehindFills(','.join(behind))
+        changed = owned_changed = False
+        self.external_checked_ns = now
+        for key, quantity, orders, row, leverage in updates:
+            delta = self._update_external(key, quantity, orders, 'native_account', now, row, leverage)
+            changed |= delta
+            owned_changed |= delta and self.instrument_keys.get(key) in owned
+        if changed:
+            # 外部数量改变后，旧市值基数不能继续用于盈亏差分，重建前保留退出能力。
+            self.capital_state = None
+            self._external_changed()
+        return owned_changed
+
+    def _update_external(self, key, quantity, orders, source, now, row=None, leverage=0.):
+        iid = self.instrument_keys.get(key)
+        half = float(self.instruments[iid].size_increment) / 2 if iid in self.instruments else 1e-12
+        if not math.isfinite(quantity):
+            raise ValueError('invalid external quantity')
+        quantity = quantity if abs(quantity) >= half else 0.
+        old = self.external.get(key)
+        if not quantity and not orders:
+            if old is None:
+                return False
+            self.external.pop(key)
+            self._record('external_position_released', instrument=key, previous=old, source=source)
+            return True
+        symbol = self._symbol(iid) if iid else key.split('.')[0].removesuffix('-PERP')
+        if not leverage:
+            leverage = (old or {}).get('leverage') or self.config.account_leverage_overrides.get(
+                symbol, self.config.account_leverage)
+        record = {'symbol': symbol, 'quantity': quantity, 'open_orders': bool(orders),
+                  'reason': 'position_and_open_orders' if quantity and orders else 'position' if quantity else 'open_orders',
+                  'source': source, 'detected_ns': old['detected_ns'] if old else now, 'updated_ns': now,
+                  'configured': iid is not None, 'leverage': float(leverage)}
+        if row is not None:
+            # 账户字段为该合约净仓口径；与本策略阶段重叠时包含本策略数量。
+            record.update({f'account_{name}': float(row.get(native) or 0) for name, native in (
+                ('position_amt', 'positionAmt'), ('initial_margin', 'initialMargin'),
+                ('open_order_margin', 'openOrderInitialMargin'), ('unrealized_pnl', 'unrealizedProfit'),
+                ('notional', 'notional'), ('entry_price', 'entryPrice'))})
+        elif old:
+            record.update({k: v for k, v in old.items() if k.startswith('account_')})
+        material = (old is None or abs(old['quantity'] - quantity) >= half or old['open_orders'] != record['open_orders']
+                    or old.get('leverage') != record['leverage'])
+        self.external[key] = record
+        if material:
+            self._record('external_position_detected' if old is None else 'external_position_changed',
+                         instrument=key, quantity=quantity, open_orders=record['open_orders'], source=source,
+                         previous=old['quantity'] if old else None)
+        return material
+
+    def _external_changed(self):
+        self.external_positions = {self.instrument_keys[key]: (record['quantity'], record['leverage'])
+                                   for key, record in self.external.items()
+                                   if key in self.instrument_keys and record['quantity']}
+        pairs = {name for key in self.external if key in self.instrument_keys
+                 for name in self.by_instrument[self.instrument_keys[key]]}
+        added, removed = sorted(pairs - self.external_pairs), sorted(self.external_pairs - pairs)
+        self.external_pairs = pairs
+        self._focus_protect(pairs, 'external_exposure')
+        for name in added:
+            self._drop_entry_confirmation(name)
+            stage = self.stages.get(name)
+            if stage:
+                stage.entry_confirmed = False
+            self._record('pair_external_paused', pair=name,
+                         instruments=[str(i) for i in self._ids(name) if str(i) in self.external])
+        for name in removed:
+            self._record('pair_external_released', pair=name, manual_paused=name in self.paused)
+        if (added or removed) and self.notifier:
+            lines = ['ETF套利 · 外部持仓隔离']
+            lines += [f'{record["symbol"]} 外部数量 {record["quantity"]:.8g}' + (' 有挂单' if record['open_orders'] else '')
+                      for record in self.external.values()]
+            if added:
+                lines.append(f'暂停组合 {",".join(added)}')
+            if removed:
+                lines.append(f'解除外部暂停 {",".join(removed)}')
+            lines.append('外部仓位不平不撤；平仓且无挂单后自动解除，人工暂停保持。')
+            try:
+                self.notifier.send(f'{self.id}:external:{self.clock.timestamp_ns()}', '\n'.join(lines))
+            except Exception as exc:
+                self.notification_error = f'external:{type(exc).__name__}'
+                self.log.error(f'WeCom external notification failed error={type(exc).__name__}')
+        self._save()
+
+    def _foreign_orders(self, iid):
+        return [o for o in self.cache.orders_open(instrument_id=iid) + self.cache.orders_inflight(instrument_id=iid)
+                if str(o.client_order_id) not in self.orders]
+
+    def _external_quantity(self, iid):
+        record = self.external.get(str(iid))
+        return record['quantity'] if record else 0.
+
+    def _is_paused(self, name):
+        return name in self.paused or name in self.external_pairs
+
+    # NT缓存可能包含或不含外部数量，两种口径之一一致即可。
+    def _unexplained(self, iid, residual):
+        half = float(self.instruments[iid].size_increment) / 2
+        return abs(residual) >= half and abs(residual - self._external_quantity(iid)) >= half
+
+    def _external_only_residual(self):
+        """本策略缓存中剩余的仓位和挂单全部属于已隔离外部敞口。"""
+        nets = {}
+        for position in self.cache.positions_open(strategy_id=self.id):
+            nets[position.instrument_id] = nets.get(position.instrument_id, Decimal(0)) + position.signed_decimal_qty()
+        orders = self.cache.orders_open(strategy_id=self.id) + self.cache.orders_inflight(strategy_id=self.id)
+        if not nets and not orders:
+            return False
+        for iid, net in nets.items():
+            if iid not in self.instruments or str(iid) not in self.external:
+                return False
+            half = float(self.instruments[iid].size_increment) / 2
+            if abs(net) >= half and abs(float(net) - self._external_quantity(iid)) >= half:
+                return False
+        return all(str(o.client_order_id) not in self.orders and str(o.instrument_id) in self.external for o in orders)
+
+    @staticmethod
+    def _load_external(data):
+        if not isinstance(data, dict):
+            raise RuntimeError('invalid external isolation checkpoint')
+        loaded = {}
+        for key, record in data.items():
+            quantity = record.get('quantity') if isinstance(record, dict) else None
+            if (not isinstance(key, str) or type(quantity) not in (int, float) or not math.isfinite(quantity)
+                    or type(record.get('open_orders')) is not bool or not isinstance(record.get('symbol'), str)
+                    or not isinstance(record.get('reason'), str) or type(record.get('detected_ns')) is not int
+                    or type(record.get('leverage')) not in (int, float)
+                    or not math.isfinite(record['leverage']) or not record['leverage'] > 0):
+                raise RuntimeError(f'invalid external isolation checkpoint: {key}')
+            loaded[key] = dict(record, quantity=float(quantity), leverage=float(record['leverage']))
+        return loaded
+
+    def _external_status(self):
+        value, margin, gross = external_risk(self.external_positions, self.markets)
+        return {'instruments': self.external, 'paused_pairs': sorted(self.external_pairs),
+                'checked_ns': self.external_checked_ns or None,
+                'live_margin': margin if math.isfinite(margin) else None,
+                'live_gross': gross if math.isfinite(gross) else None,
+                'fixed_margin': self.capital_state.external_margin if self.capital_state else None,
+                'fixed_gross': self.capital_state.external_gross if self.capital_state else None,
+                'release_policy': 'auto_on_stable_native_flat_and_no_open_orders'}
+
     def _available_capital(self):
         return self._capital_headroom()[0]
 
     def _capital_headroom(self):
         return capital_headroom(self.capital_state, self.stages, self.orders, self.markets, self.pairs,
                                 self.realized_pnl, self.fees, float(self.config.capital_fraction),
-                                float(self.config.gross_leverage))
+                                float(self.config.gross_leverage), self.external_positions)
 
     def _capital_status(self, now):
         latest = self.last_capital_snapshot
@@ -522,7 +753,8 @@ class EtfArbStrategy(LiveStrategy):
                 'available_at_check': latest.available if latest else None,
                 'local_headroom': self._available_capital() if self.capital_state else None, 'inflight': self.capital_inflight,
                 'worker_alive': self.capital_reader.worker.is_alive() if self.capital_reader else False,
-                'error': self.capital_error, 'refresh_policy': 'once_per_stage',
+                'error': self.capital_error, 'refresh_policy': 'new_stage_and_venue_poll_external_reconciliation',
+                'external_checked_ns': self.external_checked_ns or None,
                 'realized_pnl': self.realized_pnl, 'fees': self.fees}
 
     def _validate_events(self, events, now):
@@ -738,12 +970,17 @@ class EtfArbStrategy(LiveStrategy):
     @guarded_callback
     def on_quote_tick(self, tick):
         self._assert_thread()
+        if self.focus_floor_ns and tick.ts_init <= self.focus_floor_ns.get(tick.instrument_id, -1):
+            return
         market = self.markets[tick.instrument_id]
         if tick.ts_event < market.quote_ns:
             return
         self.market_revisions[tick.instrument_id] += 1
         bid, ask = float(tick.bid_price), float(tick.ask_price)
         now = self.clock.timestamp_ns()
+        if not market.quote_ns and self.focus_prior:
+            # 恢复订阅后的首个L1与退订前价格比较，保留价格变化时间语义。
+            market.bid, market.ask = self.focus_prior.pop(tick.instrument_id, (market.bid, market.ask))
         if bid != market.bid:
             market.bid_changed_ns = now
         if ask != market.ask:
@@ -762,6 +999,8 @@ class EtfArbStrategy(LiveStrategy):
     @guarded_callback
     def on_order_book_deltas(self, deltas):
         self._assert_thread()
+        if self.focus_floor_ns and deltas.ts_init <= self.focus_floor_ns.get(deltas.instrument_id, -1):
+            return
         market = self.markets[deltas.instrument_id]
         if deltas.ts_event < market.depth_ns:
             return
@@ -781,6 +1020,8 @@ class EtfArbStrategy(LiveStrategy):
         self._assert_thread()
         item = data.data if isinstance(data, CustomData) else data
         if not isinstance(item, BinanceFuturesMarkPriceUpdate):
+            return
+        if self.focus_floor_ns and item.ts_init <= self.focus_floor_ns.get(item.instrument_id, -1):
             return
         market = self.markets[item.instrument_id]
         if item.ts_event < market.funding_seen_ns:
@@ -827,7 +1068,8 @@ class EtfArbStrategy(LiveStrategy):
         gaps = [entry_gap(fair, *markets, side) for side in (1, -1)] if fair else None
         target = min(self.config.exit_gap_cap, self.config.exit_gap +
                      ((now - stage.started_ns) // HOUR) * self.config.exit_hour_step) if stage else self.config.exit_gap
-        return {'pair': name, 'time_ns': now, 'ready': self.ready, 'paused': name in self.paused,
+        return {'pair': name, 'time_ns': now, 'ready': self.ready, 'paused': self._is_paused(name),
+                'external_paused': name in self.external_pairs,
                 'active_pairs': list(self.stages), 'executing_pair': self.executing_pair,
                 'fair': asdict(fair) if fair else None, 'baseline_segment': self.baselines[name].segment_key,
                 'entry_gaps': gaps, 'entry_gap_cap': self.config.entry_gap_cap,
@@ -929,7 +1171,7 @@ class EtfArbStrategy(LiveStrategy):
             self.blocked_minute = minute
             self.calendar_blocked = self.calendar.entry_blocked(now, self.config)
         retry = self.execution_retries.get(name)
-        return self.audit_failed or name in self.paused or bool(retry and (retry.halted or now < retry.next_attempt_ns)) or bool(self._venue_reason(name, now)) or self.calendar_blocked or any(
+        return self.audit_failed or self._is_paused(name) or name in self.focus.suspended or bool(retry and (retry.halted or now < retry.next_attempt_ns)) or bool(self._venue_reason(name, now)) or self.calendar_blocked or any(
             self.markets[iid].funding_blocked(now, self.config.funding_block_minutes, self.config.max_funding_age_ms)
             for iid in self._ids(name))
 
@@ -976,6 +1218,10 @@ class EtfArbStrategy(LiveStrategy):
         self._decision(name, 'confirmation_started', side=side, deadline_ns=deadline,
                        reentry=name in self.stages)
         self.clock.set_time_alert_ns(f'etf.confirm.{name}.{now}', deadline, callback=self._timer_event)
+        if self.focus.active:
+            self.focus.signal(name)
+        elif self.config.subscription_focus:
+            self._focus_start(name, now)
 
     def _drop_exit_confirmation(self, stage):
         started = stage.exit_candidate_ns
@@ -1016,6 +1262,8 @@ class EtfArbStrategy(LiveStrategy):
         now = self.clock.timestamp_ns()
         drive = False
         for name in self.by_instrument[iid]:
+            if name in self.focus.suspended:
+                continue
             stage = self.stages.get(name)
             fair = self._stage_signal_fair(stage, now) if stage else self._fair(name, now)
             if fair is None:
@@ -1028,6 +1276,8 @@ class EtfArbStrategy(LiveStrategy):
                     self._drop_exit_confirmation(stage)
                 continue
             plus, minus = entry_gap(fair, etf, under, 1), entry_gap(fair, etf, under, -1)
+            if self.focus.active:
+                self.focus.observe(name, max(plus, minus), now)
             candidate = self.confirmations.get(name)
             side = stage.side if stage else (candidate[0] if candidate else (1 if plus >= minus else -1))
             gap = plus if side > 0 else minus
@@ -1078,7 +1328,7 @@ class EtfArbStrategy(LiveStrategy):
             drive |= name in self.confirmed and self._entry_market_ready(name)
             if not entry_allowed:
                 continue
-            if (stage and (stage.entry_confirmed or stage.exit_reason or stage.adding_error)) or self.exiting or self.fault_reason or name in self.paused or name in self.confirmations or not self._quotes_ready(name) or self._blocked(name, now):
+            if (stage and (stage.entry_confirmed or stage.exit_reason or stage.adding_error)) or self.exiting or self.fault_reason or self._is_paused(name) or name in self.confirmations or not self._quotes_ready(name) or self._blocked(name, now):
                 continue
             if not stage and now < self.capital_retry_ns:
                 continue
@@ -1090,11 +1340,106 @@ class EtfArbStrategy(LiveStrategy):
         if drive:
             self._drive()
 
+    def _market_data_type(self, iid):
+        return DataType(BinanceFuturesMarkPriceUpdate, metadata={'instrument_id': iid})
+
+    def _subscribe_market(self, iid):
+        self.subscribe_quote_ticks(iid, client_id=self.data_client)
+        self.subscribe_order_book_deltas(iid, BookType.L2_MBP, depth=5,
+                                         client_id=self.data_client, params={'update_speed': 100})
+        self.subscribe_data(self._market_data_type(iid), client_id=self.data_client)
+
+    def _focus_gap(self, name, now):
+        stage = self.stages.get(name)
+        fair = stage.fair if stage else self._fair(name, now)
+        etf, under = (self.markets[i] for i in self._ids(name))
+        if fair is None or min(etf.bid, etf.ask, under.bid, under.ask) <= 0:
+            return -math.inf
+        return max(entry_gap(fair, etf, under, 1), entry_gap(fair, etf, under, -1))
+
+    def _focus_owned(self):
+        return (set(self.stages) | self.external_pairs
+                | {order.pair for order in self.orders.values() if not order.terminal})
+
+    # 聚焦期间新出现需保护的组合（如外部持仓）立即恢复其合约订阅，聚焦继续。
+    def _focus_protect(self, names, reason):
+        if not self.focus.active or self.stopping or self.exiting or self.fault_reason:
+            return
+        promoted, restored = self.focus.promote(names, {name: self._ids(name) for name in self.pairs})
+        if not promoted:
+            return
+        now = self.clock.timestamp_ns()
+        for iid in restored:
+            self.focus_floor_ns[iid] = now
+        self._record('subscription_focus_promoted', reason=reason, pairs=sorted(promoted),
+                     resubscribed_instruments=sorted(map(str, restored)), resubscribed_streams=list(STREAMS))
+        for iid in sorted(restored, key=str):
+            self._subscribe_market(iid)
+
+    # 首个入场确认开始时缩小实时订阅；只在状态转换时扫描全部组合。
+    def _focus_start(self, trigger, now):
+        if self.focus_restoring:
+            self.focus_deferred = trigger
+            return
+        if self.focus.active or self.stopping or self.exiting or self.fault_reason:
+            return
+        owned = self._focus_owned()
+        gaps = {name: self._focus_gap(name, now) for name in self.pairs}
+        retained, suspended, released = focus_plan(gaps, trigger, owned,
+                                                   {name: self._ids(name) for name in self.pairs})
+        if not suspended:
+            return
+        # 先切换本地状态，再发送退订命令；同步回调和已排队数据都按暂停状态处理。
+        self.focus.start(now, trigger, retained, suspended, released)
+        for name in suspended:
+            self._drop_entry_confirmation(name)
+            self.entry_price_wait.pop(name, None)
+        for iid in released:
+            market = self.markets[iid]
+            self.focus_floor_ns[iid] = math.inf
+            if market.quote_ns:
+                self.focus_prior[iid] = market.bid, market.ask
+            market.bid = market.ask = market.bid_size = market.ask_size = 0.
+            market.quote_ns = market.depth_ns = 0
+            market.book.reset()
+        self._record('subscription_focus_started', trigger=trigger, reason='entry_confirmation_started',
+                     retain_gap=RETAIN_GAP, gaps={name: gaps[name] if math.isfinite(gaps[name]) else None for name in sorted(gaps)},
+                     retained_pairs=sorted(retained), suspended_pairs=sorted(suspended),
+                     owned_pairs=sorted(owned), unsubscribed_instruments=sorted(map(str, released)),
+                     unsubscribed_streams=list(STREAMS))
+        for iid in sorted(released, key=str):
+            self.unsubscribe_quote_ticks(iid, client_id=self.data_client)
+            self.unsubscribe_order_book_deltas(iid, client_id=self.data_client)
+            self.unsubscribe_data(self._market_data_type(iid), client_id=self.data_client)
+
+    # 恢复后旧L1/L5已失效，只接受恢复时点之后初始化的行情。
+    def _focus_end(self, reason):
+        now = self.clock.timestamp_ns()
+        status = self.focus.status(now)
+        released = self.focus.released
+        for iid in released:
+            self.focus_floor_ns[iid] = now
+        self.focus.end()
+        self._record('subscription_focus_ended', reason=reason, trigger=status['trigger'],
+                     duration_ms=(now - status['started_ns']) / 1e6, traded=status['traded'],
+                     retained_pairs=status['retained_pairs'], restored_pairs=status['suspended_pairs'],
+                     resubscribed_instruments=status['unsubscribed_instruments'],
+                     resubscribed_streams=list(STREAMS))
+        self.focus_restoring = True
+        try:
+            for iid in sorted(released, key=str):
+                self._subscribe_market(iid)
+        finally:
+            self.focus_restoring = False
+        deferred, self.focus_deferred = self.focus_deferred, None
+        if deferred in self.confirmations and not self.focus.active:
+            self._focus_start(deferred, self.clock.timestamp_ns())
+
     def _confirm(self, name):
         self._assert_thread()
         candidate = self.confirmations.get(name)
         stage = self.stages.get(name)
-        if candidate is None or self.stopping or self.exiting or self.fault_reason or name in self.paused or (stage and (stage.exit_reason or stage.adding_error or stage.entry_confirmed)):
+        if candidate is None or self.stopping or self.exiting or self.fault_reason or self._is_paused(name) or (stage and (stage.exit_reason or stage.adding_error or stage.entry_confirmed)):
             self._drop_entry_confirmation(name)
             if candidate:
                 self._decision(name, 'confirmation_skipped', reason='confirmed_or_stopped_or_paused')
@@ -1245,7 +1590,7 @@ class EtfArbStrategy(LiveStrategy):
             if instrument.max_notional:
                 maximum = min(maximum, float(instrument.max_notional) / levels[leg][0][0] / ratio)
             if not closing and limits[leg] is not None:
-                held = self._instrument_quantity(iid, absolute=True)
+                held = self._instrument_quantity(iid, absolute=True) + abs(self._external_quantity(iid))
                 cap_price = max(levels[leg][0][0], markets[leg].ask, markets[leg].mark)
                 remaining = limits[leg] - abs(held) * cap_price
                 maximum = min(maximum, max(0., remaining) / cap_price / ratio)
@@ -1288,7 +1633,7 @@ class EtfArbStrategy(LiveStrategy):
                 valid &= all(limit is None or abs(held + q) * max(fill[0], m.ask, m.mark) <= limit + 1e-6
                              for limit, held, q, fill, m in zip(limits,
                                  [abs(prior[leg]) + self._instrument_quantity(iid, excluding=name, absolute=True)
-                                  for leg, iid in enumerate(ids)], map(abs, quantities), fills, markets))
+                                  + abs(self._external_quantity(iid)) for leg, iid in enumerate(ids)], map(abs, quantities), fills, markets))
                 notionals = [abs(q) * max(fill[0], market.ask, market.mark)
                              for q, fill, market in zip(quantities, fills, markets)]
                 valid &= sum(notionals) <= gross_left + 1e-6
@@ -1353,12 +1698,20 @@ class EtfArbStrategy(LiveStrategy):
 
         def pair_status(name):
             stage = self.stages.get(name)
-            return {'paused': name in self.paused, 'phase': stage.phase if stage else None,
+            return {'paused': self._is_paused(name), 'manual_paused': name in self.paused,
+                    'external_paused': name in self.external_pairs,
+                    'external_instruments': {str(i): self.external[str(i)] for i in self._ids(name) if str(i) in self.external},
+                    'subscription_suspended': name in self.focus.suspended,
+                    'phase': stage.phase if stage else None,
                     'pending_orders': sum(order.pair == name and not order.terminal for order in self.orders.values())}
 
         if action == 'status' and target is None:
             return {'result': 'ok', 'ready': self.ready, 'stopping': self.stopping or self.exiting,
-                    'fault': self.fault_reason or None, 'pairs': {name: pair_status(name) for name in self.pairs}}
+                    'fault': self.fault_reason or None, 'pairs': {name: pair_status(name) for name in self.pairs},
+                    'external': {'instruments': self.external, 'checked_ns': self.external_checked_ns or None},
+                    'subscription_focus': {key: value for key, value in self.focus.status(self.clock.timestamp_ns()).items()
+                                           if key in ('active', 'trigger', 'retained_pairs', 'suspended_pairs',
+                                                      'quiet_remaining_ms', 'traded')}}
         target = (target or '').strip().upper()
         name = target
         if name not in self.pairs:
@@ -1426,7 +1779,7 @@ class EtfArbStrategy(LiveStrategy):
                 return 'hedge_reconciliation_required'
         for iid in ids:
             position = sum((p.signed_decimal_qty() for p in self.cache.positions_open(instrument_id=iid)), Decimal(0))
-            if abs(float(position) - self._instrument_quantity(iid)) >= float(self.instruments[iid].size_increment) / 2:
+            if self._unexplained(iid, float(position) - self._instrument_quantity(iid)):
                 return 'position_reconciliation_required'
         return self._venue_reason(name, self.clock.timestamp_ns())
 
@@ -1596,7 +1949,7 @@ class EtfArbStrategy(LiveStrategy):
             side, fair, triggered = self.confirmations[name]
             etf, under = (self.markets[i] for i in self._ids(name))
             gap = entry_gap(fair, etf, under, side)
-            if (name in self.paused or self._blocked(name, now) or not self._quotes_ready(name) or
+            if (self._is_paused(name) or self._blocked(name, now) or not self._quotes_ready(name) or
                     self._fair(name, now) != fair or not self._entry_gap_allowed(gap)):
                 self.confirmations.pop(name)
                 self.confirmed.discard(name)
@@ -1678,7 +2031,7 @@ class EtfArbStrategy(LiveStrategy):
                     self._exit(stage, 'hedge_timeout', pause=not (retry and retry.recovering))
                     self._close(stage)
                 elif quotes_ready:
-                    reducing = stage.phase in ['exit', 'exit_repair'] or stage.pair in self.paused
+                    reducing = stage.phase in ['exit', 'exit_repair'] or self._is_paused(stage.pair)
                     leg = 1
                     if reducing and not (delta * stage.quantities[1] < 0 and abs(delta) <= abs(stage.quantities[1]) + 1e-9):
                         leg = 0
@@ -1832,7 +2185,8 @@ class EtfArbStrategy(LiveStrategy):
             maximum = min(maximum, gross_left / risk_price, free /
                           (1 / stage.native_leverages[leg] + 2 * self.config.taker_fee) / risk_price)
             if stage.native_limits[leg] is not None:
-                maximum = min(maximum, max(0., stage.native_limits[leg] / max(book[0][0], market.ask, market.mark) - self._instrument_quantity(iid, absolute=True)))
+                maximum = min(maximum, max(0., stage.native_limits[leg] / max(book[0][0], market.ask, market.mark)
+                                           - self._instrument_quantity(iid, absolute=True) - abs(self._external_quantity(iid))))
         theory = stage.fair.price((self.markets[ids[1]].bid + self.markets[ids[1]].ask) / 2)
         if theory <= 0:
             return None
@@ -1939,16 +2293,21 @@ class EtfArbStrategy(LiveStrategy):
             price = max(self.markets[iid].ask, self.markets[iid].mark,
                         expected_prices[leg] if expected_prices and expected_prices[leg] else 0.)
             limit = stage.native_limits[leg]
-            if not reducing and limit is not None and (self._instrument_quantity(iid, absolute=True) + abs(signed)) * price > limit + 1e-6:
+            external = self._external_quantity(iid)
+            if not reducing and limit is not None and (self._instrument_quantity(iid, absolute=True) + abs(external) + abs(signed)) * price > limit + 1e-6:
                 stage.next_attempt_ns = now + self.config.retry_interval_ms * 1_000_000
                 self._add_wait(stage, 'native_notional_limit')
                 self._record('submission_notional_block', pair=stage.pair, instrument=str(iid), limit=limit)
                 return
-            net = self._instrument_quantity(iid)
+            # 交易所按账户净仓判断reduce-only，外部数量可能缩小或反转净仓。
+            net = self._instrument_quantity(iid) + external
+            reduce_only = reducing and signed * net < 0 and abs(signed) <= abs(net) + 1e-9
+            tags = [f'etf:{stage.pair}', f'batch:{stage.batches}', action]
+            if self.exiting and reducing and not reduce_only:
+                # 只减本阶段虚拟数量；NT受管停止期间按退出单放行，不平外部数量。
+                tags.append('MARKET_EXIT')
             kwargs = dict(instrument_id=iid, order_side=OrderSide.BUY if signed > 0 else OrderSide.SELL,
-                          quantity=instrument.make_qty(abs(signed)),
-                          reduce_only=reducing and signed * net < 0 and abs(signed) <= abs(net) + 1e-9,
-                          tags=[f'etf:{stage.pair}', f'batch:{stage.batches}', action])
+                          quantity=instrument.make_qty(abs(signed)), reduce_only=reduce_only, tags=tags)
             order = self.order_factory.market(**kwargs)
             pending[str(order.client_order_id)] = Pending(stage.pair, str(iid), leg, signed, now, action,
                 expected_price=expected_prices[leg] if expected_prices else None,
@@ -2011,6 +2370,9 @@ class EtfArbStrategy(LiveStrategy):
         if stage is None or unique in self.seen_fills:
             return
         self.seen_fills.add(unique)
+        if self.focus.active and not self.focus.traded:
+            self.focus.traded = True
+            self._record('subscription_focus_traded', trigger=self.focus.trigger, filled_pair=stage.pair)
         size = float(event.last_qty)
         self.markets[event.instrument_id].record_fill(event.order_side == OrderSide.BUY, size, event.ts_event)
         pending.filled = float(Decimal(str(pending.filled)) + event.last_qty.as_decimal())
@@ -2207,6 +2569,14 @@ class EtfArbStrategy(LiveStrategy):
         self._reset_execution_retries(now)
         self._poll_venue(now)
         self._receive_capital()
+        if (self.capital_refresh_due_ns and now >= self.capital_refresh_due_ns and not self._pending()
+                and self.capital_reader and not self.capital_inflight):
+            self._request_capital(now, purpose=self.capital_purpose, pair=self.capital_event_pair)
+        # 与交易所状态同频读取账户，避开在途单和开仓确认，不占用行情路径。
+        poll = self.config.venue_poll_seconds * 1_000_000_000
+        if (self.capital_reader and not self.capital_inflight and not self.confirmations and not self._pending()
+                and now - self.external_checked_ns >= poll and now - self.capital_requested_ns >= poll):
+            self._request_capital(now, purpose='external_reconciliation')
         self._pump_bootstrap(now)
         if now - self.last_health_ns >= 30_000_000_000:
             self.last_health_ns = now
@@ -2234,10 +2604,14 @@ class EtfArbStrategy(LiveStrategy):
             self._query_pending(key, pending, now)
         for name, retry in list(self.execution_retries.items()):
             if (retry.next_attempt_ns and now >= retry.next_attempt_ns and not retry.recovering and
-                    not retry.halted and name not in self.paused and now >= self.capital_retry_ns):
+                    not retry.halted and not self._is_paused(name) and now >= self.capital_retry_ns):
                 retry.next_attempt_ns = 0
                 self._market_changed(self.pairs[name].etf)
         self._drive()
+        if self.focus.active and not (self.stopping or self.exiting or self.fault_reason):
+            reason = self.focus.restore_reason(now, bool(self.stages), self._pending())
+            if reason:
+                self._focus_end(reason)
         if self.fault_reason and not self.stages:
             self._request_node_stop()
 
@@ -2274,13 +2648,16 @@ class EtfArbStrategy(LiveStrategy):
                            'baseline': self.baselines[name].describe(),
                            'fresh': self._quotes_ready(name), 'entry_blocked': above_cap or self._blocked(name, now),
                            'entry_gap_over_cap': above_cap, 'gap': gap,
-                           'entry_price_band_wait': self.entry_price_wait.get(name)}
+                           'entry_price_band_wait': self.entry_price_wait.get(name),
+                           'subscription_suspended': name in self.focus.suspended}
         self._record('health', ready=self.ready, bootstrap_remaining=[str(i) for i in self.bootstrap_remaining],
                      audit_failed=self.audit_failed,
                      available_usdt=capital['local_headroom'], capital=capital,
                      venue={'checked_ns': self.venue_checked_ns, 'error': self.venue_error,
                             'worker_alive': self.venue_monitor.worker.is_alive() if self.venue_monitor else False,
                             'events': [asdict(e) for e in self.events]}, paused=sorted(self.paused),
+                     external_paused=sorted(self.external_pairs), external=self._external_status(),
+                     subscription_focus=self.focus.status(now),
                      stages=list(self.stages), executing_pair=self.executing_pair,
                      execution_retries={name: asdict(retry) for name, retry in self.execution_retries.items()},
                      pending=sum(not p.terminal for p in self.orders.values()),
@@ -2377,8 +2754,7 @@ class EtfArbStrategy(LiveStrategy):
         if self._pending() or not self._flat(stage):
             raise RuntimeError('stage completion requires no pending orders and flat quantities')
         actual = self._position_quantities(stage.pair)
-        if any(abs(q) >= float(self.instruments[iid].size_increment) / 2
-               for iid, q in zip(self._ids(stage.pair), actual)):
+        if any(self._unexplained(iid, q) for iid, q in zip(self._ids(stage.pair), actual)):
             if stage.wait_reason != 'position_reconciliation_required':
                 for iid in self._ids(stage.pair):
                     for name in self.by_instrument[iid]:
@@ -2470,6 +2846,8 @@ class EtfArbStrategy(LiveStrategy):
                    'realized_pnl': self.realized_pnl, 'fees': self.fees,
                    'orders': {key: asdict(value) for key, value in self.orders.items()},
                    'paused': sorted(self.paused), 'seen_fills': list(self.seen_fills),
+                   'external': self.external, 'external_paused': sorted(self.external_pairs),
+                   'external_checked_ns': self.external_checked_ns,
                    'execution_retries': {name: asdict(retry) for name, retry in self.execution_retries.items()},
                    'fault': self.fault_reason, 'stopped': self.stopping,
                    'control_generation': self.started_ns if self.event_loop is not None else None,
@@ -2491,10 +2869,15 @@ class EtfArbStrategy(LiveStrategy):
         live_orders = {str(o.client_order_id): o for iid in self.markets
                        for o in self.cache.orders_open(instrument_id=iid) + self.cache.orders_inflight(instrument_id=iid)}
         checkpoint = read_state(self.state_path)
+        saved_keys = set(checkpoint['orders']) if checkpoint else set()
+        external_order_ids = {order.instrument_id for key, order in live_orders.items() if key not in saved_keys}
+        live_orders = {key: order for key, order in live_orders.items() if key in saved_keys}
         if checkpoint:
             payload = checkpoint
             if payload['version'] not in (1, 2) or payload['strategy_id'] != str(self.id):
                 raise RuntimeError('state identity mismatch')
+            # 外部隔离跨重启保留，缓存为零也须等原生账户确认后才解除。
+            self.external = self._load_external(payload.get('external', {}))
             # 未决原单缺少缓存或成交账不同步时保留检查点，交由人工核单后恢复。
             for key, saved in payload['orders'].items():
                 if saved['terminal']:
@@ -2523,9 +2906,10 @@ class EtfArbStrategy(LiveStrategy):
                 self.stages[name].open_notified |= any(saved['quantities']) or bool(saved.get('fees'))
             self.executing_pair = payload.get('executing_pair') if payload['version'] == 2 else next(iter(self.stages), None)
             if self.stages:
-                # 清仓已完成但最后检查点未落盘时，以已核对的空仓结束旧阶段。
-                if not live_orders and all(abs(q) < float(self.instruments[iid].size_increment) / 2
-                                           for iid, q in positions.items()):
+                staged = {iid for stage in self.stages.values() for iid in self._ids(stage.pair)}
+                # 清仓已完成但最后检查点未落盘时，以已核对的空仓结束旧阶段；已登记外部数量不计入。
+                if not live_orders and all(abs(positions[iid] - self._external_quantity(iid)) <
+                                           float(self.instruments[iid].size_increment) / 2 for iid in staged):
                     for stage in self.stages.values():
                         stage.quantities = [0., 0.]
                 if self.executing_pair:
@@ -2533,10 +2917,11 @@ class EtfArbStrategy(LiveStrategy):
                         raise RuntimeError('recovered batch owner absent from stages')
                     actual = self._position_quantities(self.executing_pair)
                     owner = self.stages[self.executing_pair]
-                    if any(abs(a - b) >= float(self.instruments[iid].size_increment) / 2
-                           for a, b, iid in zip(actual, owner.quantities, self._ids(owner.pair))):
+                    if any(self._unexplained(iid, a - b) for a, b, iid in zip(actual, owner.quantities, self._ids(owner.pair))):
                         raise RuntimeError('checkpoint position requires manual reconciliation')
-                if any(abs(q - self._instrument_quantity(iid)) >= float(self.instruments[iid].size_increment) / 2
+                # 阶段合约上未登记的差异无法区分漏记成交与外部仓位，保持严格核对。
+                if any(iid in staged and str(iid) not in self.external and
+                       abs(q - self._instrument_quantity(iid)) >= float(self.instruments[iid].size_increment) / 2
                        for iid, q in positions.items()):
                     raise RuntimeError('recovered portfolio differs from exchange positions')
                 owners = set()
@@ -2563,10 +2948,19 @@ class EtfArbStrategy(LiveStrategy):
                     stage.repair_deadline_ns = 0
                     stage.pause_after_exit = True
                     stage.next_attempt_ns = 0
-                self._save()
-                return
-        if any(abs(q) > 1e-9 for q in positions.values()) or live_orders:
+        if live_orders and not self.stages:
             raise RuntimeError('startup requires flat configured instruments or matching recovery state')
+        # 其余差异均为外部数量：不并入阶段、不平仓，只暂停相关组合。
+        now = self.clock.timestamp_ns()
+        for iid, quantity in positions.items():
+            unknown = quantity - self._instrument_quantity(iid)
+            if abs(unknown) >= float(self.instruments[iid].size_increment) / 2 or str(iid) not in self.external:
+                self._update_external(str(iid), unknown,
+                                      iid in external_order_ids or bool(self.external.get(str(iid), {}).get('open_orders')),
+                                      'startup_cache', now)
+        for key in self.external.keys() - self.instrument_keys.keys():
+            self._record('external_unconfigured_retained', instrument=key, record=self.external[key])
+        self._external_changed()
         self._save()
 
     def on_stop(self):
@@ -2583,8 +2977,10 @@ class EtfArbStrategy(LiveStrategy):
         if self.startup_failed:
             self._close_resources()
             return
-        if (not self._pending() and not self.cache.positions_open(strategy_id=self.id)
-                and not self.cache.orders_open(strategy_id=self.id) and not self.cache.orders_inflight(strategy_id=self.id)):
+        if not self._pending() and (
+                (not self.cache.positions_open(strategy_id=self.id) and not self.cache.orders_open(strategy_id=self.id)
+                 and not self.cache.orders_inflight(strategy_id=self.id))
+                or (all(self._flat(stage) for stage in self.stages.values()) and self._external_only_residual())):
             for stage in self.stages.values():
                 self._execution_balanced(stage)
                 if stage.open_notified or stage.exit_notified or stage.realized_pnl or stage.fees:
@@ -2599,7 +2995,8 @@ class EtfArbStrategy(LiveStrategy):
             self.orders.clear()
             self.executing_pair = None
         self._save()
-        self._record('stopped', stats=self.stats, remaining={name: asdict(s) for name, s in self.stages.items()})
+        self._record('stopped', stats=self.stats, remaining={name: asdict(s) for name, s in self.stages.items()},
+                     subscription_focus=self.focus.status(self.clock.timestamp_ns()))
         self._close_resources()
 
     def _close_resources(self):
@@ -2631,6 +3028,11 @@ class EtfArbStrategy(LiveStrategy):
             self.runtime_lock.close()
             self.runtime_lock = None
 
+    def stop(self):
+        # NT的_pending_stop不可从Python读取，记录受管停止以区分单独的market_exit。
+        self.stop_requested = True
+        super().stop()
+
     def on_market_exit(self):
         self._assert_thread()
         self.exiting = True
@@ -2650,6 +3052,17 @@ class EtfArbStrategy(LiveStrategy):
             return
         super().close_position(position, client_id, tags, time_in_force, reduce_only, quote_quantity, params)
 
+    # NT的market_exit会按合约发送全撤，交易所会一并撤掉同账户外部挂单；只撤本策略登记的订单。
+    def cancel_all_orders(self, instrument_id, order_side=OrderSide.NO_ORDER_SIDE, client_id=None, params=None):
+        for order in self.cache.orders_open(instrument_id=instrument_id, strategy_id=self.id):
+            pending = self.orders.get(str(order.client_order_id))
+            if order_side != OrderSide.NO_ORDER_SIDE and order.side != order_side:
+                continue
+            if pending is None:
+                self._record('external_order_preserved', instrument=str(instrument_id), order=str(order.client_order_id))
+            elif not pending.terminal:
+                self.cancel_order(order, client_id=client_id, params=params)
+
     # NT自带退出检查也由LiveClock触发，退出收尾必须回到同一线程。
     def _check_market_exit(self, event):
         if self.stopping:
@@ -2664,5 +3077,12 @@ class EtfArbStrategy(LiveStrategy):
         self._assert_thread()
         if self._pending() or self.stages:
             self._drive()
+            return
+        # 本策略阶段和订单已清零，NT缓存只剩已隔离外部数量时，基类会反复close_position直至次数上限。
+        # 直接Actor.stop：先执行on_stop，再由Actor._stop取消全部计时器(含MARKET_EXIT_CHECK)；
+        # 已排队的旧检查回调由stopping标记和NT的RUNNING状态检查丢弃。
+        if self.stop_requested and self.is_running and self.is_exiting() and self._external_only_residual():
+            self._record('market_exit_external_residual', instruments=sorted(self.external))
+            Actor.stop(self)
             return
         super()._check_market_exit(event)

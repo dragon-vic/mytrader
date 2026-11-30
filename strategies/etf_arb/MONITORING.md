@@ -29,6 +29,8 @@ cd /home/ubuntu/pycharm_nt
 
 支持组合名和能唯一确定组合的合约简称，例如 `MSTR` 对应 `MSTU`。同一个简称匹配多个组合时，改用组合名，例如 `SKUU` 或 `SKDD`。
 
+`status`中`paused`为实际是否禁开仓，`manual_paused`为人工/重试/复核暂停，`external_paused`与`external_instruments`为外部持仓/挂单隔离；无参数`status`另含`external`汇总。外部隔离由策略在原生账户确认外部平仓且无挂单后自动解除，`resume`不能解除外部隔离，只解除人工暂停（返回`applied`但`paused`仍为true）；外部暂停时对未人工暂停的组合执行`resume`返回`unchanged`。
+
 暂停只禁止该组合开仓和加仓。已提交订单继续核对，风险修复和正常退出继续执行。恢复前核对两腿在途订单、NT 仓位、已有对冲和交易所合约状态。恢复成功清零该组合开仓失败计数，下一次开仓或加仓重新走盘口确认。
 
 `applied` 表示已写入检查点，`unchanged` 表示已是目标状态。`rejected` 带拒绝原因。`unavailable` 表示命令未获持久化确认。收到超时回执时执行 `status <组合>` 核对是否生效。若 `reason` 为 `checkpoint_failed`，组合在内存中保持暂停，并进入策略原有检查点故障处理。一次执行一条命令，请求有效期五秒，升级由受管理的重启生效。仅在用户要求操作时执行 `pause` 或 `resume`。
@@ -37,7 +39,7 @@ cd /home/ubuntu/pycharm_nt
 
 1. 数据时间、运行状态、是否有异常或心跳过期。
 2. 九组合最近可成交偏离、今日采样峰值和对应北京时间，报价是否可用。
-3. 当前阶段、双腿数量、待处理订单、暂停组合；今日开闭阶段和成交回报数量。
+3. 当前阶段、双腿数量、待处理订单、暂停组合与外部持仓隔离；今日开闭阶段和成交回报数量。
 4. 行情延迟、采集是否存活/丢数据、最近节点日志错误数量。
 5. 有异常时指出具体组合、时间和事件。用户仅要求查询时保持查询范围。
 
@@ -48,6 +50,7 @@ cd /home/ubuntu/pycharm_nt
 - 正常连接下最后bid/ask持续有效，未推送表示值延续。`quote_available`表示报价数值有效，心跳时间和策略运行状态独立报告。最近偏离保留显示。
 - `daily_peak`使用有基线的30秒盘口心跳样本；记录覆盖见`today.coverage`。逐笔峰值从事件盘口采集复盘。
 - `stages`、`executing_pair`和`pending_orders`来自策略检查点；`available_usdt`来自最近健康心跳。它们用于策略监控；需要核对交易所真实仓位和挂单时，另行调用已有只读账户接口。
+- `paused_pairs`是人工/重试/复核暂停；`external_paused_pairs`与`external_positions`来自检查点外部隔离记录（数量为账户净仓减本策略阶段，`account_*`字段为该合约账户净仓口径）。health的`external`另含外部保证金与名义占用、最近核对时间；`capital.external_checked_ns`为最近稳定账户核对时间。
 - `order_batches_sent`是双腿发单动作数，`fill_events`是成交回报条数，一个订单可以有多条成交回报。手续费按原币种列出。
 - 盈亏字段当前为空并说明来源需求；不要把账户余额变化或订单名义额当成策略净利润。
 - `recent_events`包含退出请求和异常事件，正常计划退出也会出现在这里；结合reason判断。
@@ -60,3 +63,5 @@ cd /home/ubuntu/pycharm_nt
 服务器连接通过已配置的服务器访问工具完成；监控文件不保存连接凭据。
 
 微信提醒状态由`notifications`提供，包含已发送、失败、拒绝、待发数量、后台线程状态及策略侧通知异常。通知故障与交易状态独立。
+
+- `subscription_focus`记录聚焦状态、保留/退订组合及恢复倒计时；组合的`subscription_suspended`表示主动退订，恢复由原进程重新订阅完成。外部持仓涉及合约始终保留用于资金估值。

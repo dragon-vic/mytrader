@@ -1,0 +1,48 @@
+{
+  "date": "2026-11-30",
+  "nautilus_version": "1.230.0",
+  "review_model": "claude-opus-5-5",
+  "validation": {
+    "external_ownership_and_capital": 18,
+    "subscription_focus": 21,
+    "live_clock": 2,
+    "independent_capital": 4,
+    "cross_feature_adapter": 5,
+    "control_batching": 4,
+    "account_snapshot_regressions": 8,
+    "total_scenarios": 62
+  },
+  "public_binance_validation": {
+    "date": "2026-11-30",
+    "execution_clients": 0,
+    "result": "L1/L5/mark stopped for NVDA while NVDL continued; all three resumed after resubscribe"
+  },
+  "performance": {
+    "date": "2026-11-29",
+    "method": "Real NT Binance decode/DataEngine/callbacks with bounded recording; owner queue measured separately from exchange/network",
+    "full_17_symbols_7000_packets_s": {
+      "queue_p99_ms": 2.171294,
+      "queue_max_ms": 6.895465,
+      "dropped": 0
+    },
+    "focused_4_symbols_7000_packets_s": {
+      "queue_p99_ms": 1.838532,
+      "queue_max_ms": 7.105016,
+      "dropped": 0
+    },
+    "sustained_20000_packets_s": {
+      "full_queue_p99_ms": 3740.468491,
+      "focused_queue_p99_ms": 2223.980198,
+      "within_100ms": false
+    }
+  },
+  "release_rules": {
+    "preserve_external_positions": true,
+    "budget_includes_external_margin_gross_upnl": true,
+    "focus_retain_gap": 0.018,
+    "no_fill_quiet_seconds": 180,
+    "restore_action": "resubscribe_same_process",
+    "stale_account_fast_retries": 5,
+    "later_retry_seconds": 5
+  }
+}

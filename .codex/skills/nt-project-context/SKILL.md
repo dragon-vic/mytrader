@@ -29,6 +29,7 @@ description: nt_quant 当前实盘入口、共享模块、策略职责、目录�
 | `run.py`、`live.py` | 配置选择、构建Node、停止协议、运行与报告收尾 |
 | `utils/live_node.py` | manage_stop策略完成退出后再关闭NT客户端，重复停止请求合并 |
 | `adapters/binance.py` | Binance市场、凭据、客户端工厂与市价规格 |
+| `adapters/binance_data.py` | 合约L5/标记价真实退订、按合约串行切换、部分深度WS快照、合并订阅控制帧 |
 | `adapters/binance_execution.py` | 结果未知保护、原订单核单、真实成交与NT报告链路 |
 | `adapters/binance_account.py` | 原生USDT可用保证金、模式、逐合约杠杆与限额 |
 | `utils/live_strategy.py` | owner线程归属、跨线程投递与到期计时器取消 |
@@ -53,6 +54,8 @@ ETF和SK配置启用`confirmed_orders`并关闭NT通用inflight合成终态检�
 - `baseline.py`、`close_reference.py` 管理收盘锚、分段前5分钟校准、现金市场参考。
 - `market.py` 管理最后有效L1、L5与已消耗容量。L1持续有效，行情连接错误独立处理。
 - `capital.py` 管理策略共享资金账与在途预留。
+- 外部仓位及挂单按合约隔离相关组合，原生账户每15秒在无自有在途时核对，清零后自动解除外部暂停；人工暂停独立。外部保证金、绝对名义和浮盈亏计入共同预算，停止只处理自有阶段和原订单。
+- 首个有效信号开始确认后聚焦订阅，保留触发组合、偏离达到1.8%的组合及自有/外部仓位涉及组合，退订其余L1/L5/标记价，分钟线保持。有成交时全策略平仓且pending清零后恢复；无成交时全部已触发信号严格低于2%持续180秒后恢复。恢复只重新订阅，进程持续运行。
 - `special_events.py`和事件YAML管理公司行动、暂停交易、规格检查与单位重建。
 - `recorder.py` 用有界内存环形缓存与后台gzip保存事件前10秒、过程及后60秒盘口。
 - `runtime/state.json` 保存阶段、虚拟数量、订单、重试、事件边界与暂停状态。

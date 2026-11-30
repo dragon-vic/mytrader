@@ -12,8 +12,8 @@ from nautilus_trader.adapters.binance.common.symbol import BinanceSymbol
 from nautilus_trader.adapters.binance.config import BinanceDataClientConfig
 from nautilus_trader.adapters.binance.config import BinanceExecClientConfig
 from nautilus_trader.adapters.binance.config import BinanceInstrumentProviderConfig
-from nautilus_trader.adapters.binance.factories import BinanceLiveDataClientFactory
 from nautilus_trader.adapters.binance.factories import BinanceLiveExecClientFactory
+from adapters.binance_data import DataClientFactory
 from adapters.binance_execution import ConfirmedBinanceExecFactory
 from nautilus_trader.adapters.binance.futures.enums import BinanceFuturesMarginType
 from nautilus_trader.config import RoutingConfig
@@ -142,7 +142,7 @@ def build_data_client(context: LiveContext, cfg: dict[str, Any]):
             instrument_provider=instrument_provider(cfg),
             routing=routing(cfg),
         ),
-        BinanceLiveDataClientFactory,
+        DataClientFactory,
     )
 
 

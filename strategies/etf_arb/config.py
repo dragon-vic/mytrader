@@ -74,6 +74,7 @@ class EtfArbConfig(StrategyConfig, frozen=True):
     entry_price_band_buffer: float = 0.002
     account_leverage: int = 10
     account_leverage_overrides: dict[str, int] = {}
+    subscription_focus: bool = True
 
     def __post_init__(self):
         if not self.pairs or len({p.name for p in self.pairs}) != len(self.pairs):

@@ -86,6 +86,7 @@ def collect(root=ROOT):
               'fault' if fault else 'running' if health['ready'] else 'initializing')
     pairs = {name: {'current_gap_pct': p['gap'] * 100 if p['gap'] is not None else None,
                     'quote_available': p['fresh'],
+                    'subscription_suspended': p.get('subscription_suspended', False),
                     'entry_blocked': p['entry_blocked'] or age > 90 or stopped or bool(fault),
                     'baseline_ready': p['anchor_ready'], 'baseline_correction_pct': p['correction'] * 100 if p['correction'] is not None else None,
                     'baseline': p.get('baseline'),
@@ -106,6 +107,8 @@ def collect(root=ROOT):
             'executing_pair': state.get('executing_pair'),
             'pending_orders': {k: v for k, v in state['orders'].items() if not v['terminal']},
             'paused_pairs': state['paused'], 'available_usdt': health['available_usdt'],
+            'external_paused_pairs': state.get('external_paused', []),
+            'external_positions': state.get('external', {}),
             'execution_retries': state.get('execution_retries', {}),
             'today': {'date': midnight.date().isoformat(), 'stages_opened': counts['stage_open'], 'stages_closed': counts['stage_closed'],
                       'order_batches_sent': counts['orders_sent'], 'fill_events': counts['fill'],
@@ -113,6 +116,7 @@ def collect(root=ROOT):
             'latency_ms': health['quote_age_ms'], 'market_freshness': health['markets'], 'capture': health.get('capture'),
             'references': health.get('references'), 'notifications': health.get('notifications'),
             'capital': health.get('capital'), 'venue': health.get('venue'),
+            'subscription_focus': health.get('subscription_focus'),
             'fault': fault,
             'recent_events': issues[-20:], 'latest_log_error_count_in_last_2mb': error_count,
             'pnl': {'value': None, 'reason': 'query exchange reports for verified realized and unrealized PnL'}}
@@ -131,7 +135,8 @@ def markdown(data):
     stages, capture = data['stages'], data['capture']
     lines += ['', f"持仓阶段：{json.dumps(stages, ensure_ascii=False) if stages else '空阶段'}。",
               f"当前执行组合：{data['executing_pair'] or '空闲'}。",
-              f"未完成订单：{len(data['pending_orders'])}；暂停组合：{data['paused_pairs']}。",
+              f"未完成订单：{len(data['pending_orders'])}；暂停组合：{data['paused_pairs']}；外部持仓暂停：{data['external_paused_pairs']}。",
+              f"外部持仓/挂单：{json.dumps({k: {'quantity': v['quantity'], 'open_orders': v['open_orders']} for k, v in data['external_positions'].items()}, ensure_ascii=False) if data['external_positions'] else '无'}。",
               f"今日开/闭阶段：{data['today']['stages_opened']}/{data['today']['stages_closed']}；成交回报：{data['today']['fill_events']}；手续费：{data['today']['fees_by_currency']}。",
               f"本地资金余量USDT {data['available_usdt']}，行情延迟ms {data['latency_ms']}。",
               f"采集状态：{json.dumps(capture, ensure_ascii=False)}。",
