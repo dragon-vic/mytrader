@@ -1,5 +1,5 @@
 """保留未知订单，查询真实成交后再经NT报告链路更新订单和持仓。"""
-from asyncio import get_running_loop
+from asyncio import Lock, get_running_loop
 from decimal import Decimal
 import re
 from time import monotonic_ns
@@ -45,9 +45,30 @@ class IdempotentFuturesAccountHttpAPI(BinanceFuturesAccountHttpAPI):
     def __init__(self, client, clock, account_type, logger):
         super().__init__(client, clock, account_type)
         self._settings_log = logger
+        self._margin_settings_lock = Lock()
+        self._margin_config = {}
+        self._margin_checked_ns = 0
 
     # -4046明确表示目标模式已经生效；其余失败保留原异常及错误码。
     async def set_margin_type(self, symbol, margin_type, recv_window=None):
+        async with self._margin_settings_lock:
+            # 启动批量请求共享一次真实配置；已满足目标时不发POST，保留外部仓位及挂单。
+            if not self._margin_checked_ns or monotonic_ns() - self._margin_checked_ns >= 1_000_000_000:
+                rows = await self.query_futures_symbol_config()
+                self._margin_config = {str(row.symbol): row.marginType for row in rows}
+                self._margin_checked_ns = monotonic_ns()
+            key = str(symbol)
+            if key not in self._margin_config:
+                raise ValueError(f'native_margin_symbol_config_missing:{key}')
+            if self._margin_config[key] == margin_type.value:
+                self._settings_log.info(f'MARGIN_TYPE_VERIFIED symbol={symbol} margin_type={margin_type.value}')
+                return BinanceFuturesMarginTypeResponse(code=200, msg='Target margin type already active')
+            response = await self._set_margin_type(symbol, margin_type, recv_window)
+            if response.code in (200, -4046):
+                self._margin_config[key] = margin_type.value
+            return response
+
+    async def _set_margin_type(self, symbol, margin_type, recv_window):
         try:
             return await super().set_margin_type(symbol, margin_type, recv_window)
         except BinanceError as exc:

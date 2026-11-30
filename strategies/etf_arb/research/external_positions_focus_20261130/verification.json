@@ -10,8 +10,8 @@
     "cross_feature_adapter": 5,
     "control_batching": 4,
     "account_snapshot_regressions": 8,
-    "total_scenarios": 69,
-    "margin_initialization": 7
+    "total_scenarios": 75,
+    "margin_initialization": 13
   },
   "public_binance_validation": {
     "date": "2026-11-30",
@@ -50,7 +50,14 @@
     "observed_exchange_code": -4046,
     "http_status": 400,
     "meaning": "desired margin mode already active",
-    "handling": "typed native response preserving exchange code; all other errors propagate",
-    "review": "05_margin_initialization_approval.md"
+    "handling": "Native symbolConfig precheck shared for startup batch; already-active target skips POST; only -4046 from a real change request is idempotent",
+    "review": "06_mode_precheck_approval.md",
+    "additional_observed_code": -4067,
+    "external_order_preserved": true,
+    "live_readonly_probe": {
+      "symbols": 17,
+      "config_reads": 1,
+      "private_mode_writes": 0
+    }
   }
 }
