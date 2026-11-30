@@ -13,6 +13,8 @@ from nautilus_trader.adapters.binance.factories import (
     get_cached_binance_http_client, get_cached_binance_futures_instrument_provider, get_ws_base_url,
 )
 from nautilus_trader.adapters.binance.futures.execution import BinanceFuturesExecutionClient
+from nautilus_trader.adapters.binance.futures.http.account import BinanceFuturesAccountHttpAPI
+from nautilus_trader.adapters.binance.futures.schemas.account import BinanceFuturesMarginTypeResponse
 from nautilus_trader.adapters.binance.futures.schemas.user import BinanceFuturesOrderData, BinanceFuturesOrderUpdateMsg
 from nautilus_trader.adapters.binance.http.error import BinanceError
 from nautilus_trader.core.uuid import UUID4
@@ -39,9 +41,32 @@ class FuturesOrderUpdate(BinanceFuturesOrderUpdateMsg):
     o: FuturesOrderData
 
 
+class IdempotentFuturesAccountHttpAPI(BinanceFuturesAccountHttpAPI):
+    def __init__(self, client, clock, account_type, logger):
+        super().__init__(client, clock, account_type)
+        self._settings_log = logger
+
+    # -4046明确表示目标模式已经生效；其余失败保留原异常及错误码。
+    async def set_margin_type(self, symbol, margin_type, recv_window=None):
+        try:
+            return await super().set_margin_type(symbol, margin_type, recv_window)
+        except BinanceError as exc:
+            detail = exc.message if isinstance(exc.message, dict) else {}
+            code = detail.get('code')
+            if code == -4046:
+                self._settings_log.info(f'MARGIN_TYPE_UNCHANGED symbol={symbol} binance_code={code}')
+                return BinanceFuturesMarginTypeResponse(code=code, msg=str(detail.get('msg', '')))
+            self._settings_log.warning(f'MARGIN_TYPE_FAILED symbol={symbol} http_status={exc.status} '
+                                       f'binance_code={code} error={type(exc).__name__}')
+            raise
+
+
 class ConfirmedBinanceFuturesClient(BinanceFuturesExecutionClient):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        account = IdempotentFuturesAccountHttpAPI(self._http_client, self._clock,
+                                                  self._binance_account_type, self._log)
+        self._futures_http_account = self._http_account = account
         self.order_queries = set()
         self.uncertain_orders = set()
         self.submit_errors = {}
